@@ -1,192 +1,232 @@
 # aur-diff-sentinel
 
-A small CLI helper for reviewing AUR `PKGBUILD` files and update diffs.
+A small CLI for reviewing AUR `PKGBUILD` files, metadata diffs, and pending updates.
 
-It highlights suspicious or security-relevant patterns so manual review is faster and harder to skim past. It does **not** decide whether a package is safe.
+AUR diffs can be long and easy to skim past. aur-diff-sentinel highlights
+security-relevant patterns and changes so you can focus your manual review.
+It does **not** decide whether a package is safe or malicious.
 
-Python 3.14 or later is required.
+This is a personal, local-first tool used from source. It requires Python 3.14+.
 
-## Why this exists
+## Example output
 
-AUR helpers can show long package diffs during updates. Those diffs may contain a
-mix of routine packaging changes and security-relevant changes such as skipped
-checksums, new install scripts, remote shell execution, or live-system commands.
+Findings identify specific lines and reasons to inspect them:
 
-aur-diff-sentinel is meant to make those review points harder to miss. It is a
-triage tool: it helps you decide what to inspect first, not whether a package is
-safe.
+```text
+HIGH
+- PKGBUILD:5 checksum-skip              Checksum verification skipped
+- PKGBUILD:9 network-in-build           Network activity inside build function
+
+MEDIUM
+- PKGBUILD:6 install-script             Install script referenced
+
+Summary: HIGH 2, MEDIUM 1, LOW 0
+Verdict: manual review strongly recommended.
+```
+
+Use `--explain` for What, Why, and Inspect guidance, or `--verbose` for matched
+lines, rule hints, and available old/new values.
 
 ## Install from source
+
+Use a Python 3.14+ interpreter for `python` below, and have Git installed.
+The AUR workflow also requires `paru` or `yay` and `pacman` on Arch Linux.
+Direct scans of local files do not need an AUR helper.
 
 ```bash
 git clone https://github.com/RaulSeganfreddo/aur-diff-sentinel.git
 cd aur-diff-sentinel
 python -m venv .venv
 . .venv/bin/activate
-pip install -e .
-```
-
-## Usage
-
-Basic scans:
-
-```bash
+python -m pip install -e .
 aur-diff-sentinel --version
-aur-diff-sentinel PKGBUILD
-aur-diff-sentinel --diff update.diff
-aur-diff-sentinel --verbose PKGBUILD
-aur-diff-sentinel --diff --verbose update.diff
-aur-diff-sentinel --explain PKGBUILD
-aur-diff-sentinel --diff --explain update.diff
 ```
 
-AUR update workflow:
+There are no runtime Python dependencies. Installation may need network access
+to obtain build tools. Keep the checkout in place for this editable install.
+In each new shell, activate its virtualenv or invoke the executable by its full
+path: `/absolute/path/to/aur-diff-sentinel/.venv/bin/aur-diff-sentinel`.
+
+## Review pending AUR updates
+
+Start by discovering updates and reviewing their metadata:
 
 ```bash
 aur-diff-sentinel updates
-aur-diff-sentinel updates --explain
-aur-diff-sentinel updates --review-packet
-paru -Syu
-aur-diff-sentinel baseline refresh
 ```
 
-The `updates` command asks `paru` or `yay` which AUR packages have updates,
-reviews cached AUR metadata against the latest AUR metadata, and reports
-findings. It does not install, build, or update packages; external helper, `pacman`, and `git` calls have a fixed 60-second timeout.
-If one package's candidate metadata cannot be fetched, the remaining updates
-are still reviewed and the command exits with an incomplete-analysis status.
-
-Use `baseline refresh` after you manually accept/update reviewed AUR metadata.
-If findings are present, refresh is blocked unless you use `--force`.
-If relevant metadata cannot be analyzed, refresh is always blocked, including with `--force`, and the command reports an incomplete analysis.
-If candidate metadata fetch fails for one package, that baseline stays unchanged
-while other eligible baselines may still be refreshed; the command exits with
-an incomplete-analysis status.
-After a successful manual update, `baseline refresh` can advance from the
-reviewed cached metadata even when no AUR updates are still pending.
-Baselines are only advanced when the installed package version matches the
-reviewed metadata version.
-
-If you update only some pending packages, `baseline refresh` refreshes only the
-baselines whose reviewed metadata matches the installed package version. Packages
-left pending are reported but not refreshed.
-
-Baseline maintenance:
+For more context, choose an optional report mode:
 
 ```bash
-aur-diff-sentinel baseline status
-aur-diff-sentinel baseline prune
-aur-diff-sentinel baseline prune --all
+aur-diff-sentinel updates --explain
+aur-diff-sentinel updates --review-packet
 ```
 
-Use `baseline status` to see which baselines are current, which reviewed
-metadata is ready to refresh after a manual update, which reviewed updates are
-still pending, and which cached packages are no longer installed.
+The review packet is deterministic Markdown on stdout for all pending updates.
+It includes versions, analysis status, findings, evidence, files identified by
+findings, and a manual-review checklist. It cannot be combined with `--verbose`
+or `--explain`. With no findings, it lists no rule-specific files or checklist;
+manual inspection is still needed.
 
-If a reviewed package is no longer installed, use `baseline prune` to remove only
-aur-diff-sentinel's cached metadata for that package. The prune command never
-removes system packages.
+After reviewing the report, use your normal helper to review its diffs and
+decide whether to install the updates. For example, with `paru`:
 
-In `--diff` mode, the tool scans added lines from unified diffs and reports findings
-against the target file and line number when hunk metadata is available. It also
-compares simple source and checksum changes in `PKGBUILD` diffs.
+```bash
+paru -Syu
+```
+
+After a successful update, explicitly refresh the matching review baselines:
+
+```bash
+aur-diff-sentinel baseline refresh
+aur-diff-sentinel baseline status
+```
+
+The sentinel only queries the helper for discovery and fetches AUR metadata.
+It never installs, builds, updates, or executes packages. Use `--helper paru`
+or `--helper yay` on `updates` and `baseline refresh` to select a helper explicitly.
+
+## Scan local files and diffs
+
+```bash
+aur-diff-sentinel PKGBUILD
+aur-diff-sentinel --diff update.diff
+aur-diff-sentinel --verbose PKGBUILD
+aur-diff-sentinel --diff --explain update.diff
+```
+
+Paths are relative to your current directory. Diff scans inspect added lines,
+use target filenames and line numbers when available, and compare supported
+metadata changes such as source URLs, checksums, and dependencies.
+Use `aur-diff-sentinel --help` or a command's `--help` for available options.
 
 ## What it looks for
 
-aur-diff-sentinel uses conservative regex and lightweight context checks for:
+Conservative regexes and lightweight context checks cover:
 
-- skipped checksums
-- `eval`
-- remote downloads piped into shells
-- setuid/setgid permissions
-- privilege or live-system commands
-- `.install` script references
-- new install script and pacman hook files
-- ELF files added directly to AUR metadata
-- `sh -c` / `bash -c`
-- shell `source` commands
-- decoded content piped into shells
-- compact inline interpreter commands
-- network activity inside build functions
-- package manager commands in install scripts and pacman hooks
-- package manager commands run from temporary directories in live-system contexts
-- generic, build-tool, JavaScript-tooling, and likely AUR dependency additions in update diffs
-- dependency moves and removals in `PKGBUILD` and `.SRCINFO` diffs
-- combined live-system install sequences made from multiple review signals
-- obvious writes outside `$pkgdir`
-- newly added source URLs in diffs
-- source domain changes in diffs
-- HTTPS-to-HTTP source URL downgrades in diffs
-- newly added `SKIP` checksums in diffs
-- removed checksum arrays in diffs
-- checksum algorithm weakening in diffs
-- source/checksum count mismatches in diffs
-- VCS checksum `SKIP` cases at lower severity when source context is available
-- pending AUR updates discovered through `paru` or `yay`
-- cached reviewed packages that are no longer installed
+- **Sources:** new URLs, domain changes, and HTTPS-to-HTTP downgrades.
+- **Checksums:** skipped verification, removed arrays, weaker algorithms, and
+  source/checksum count mismatches, with source context for VCS cases.
+- **Execution:** `eval`, shell indirection, sourced files, inline interpreters,
+  downloaded or decoded content piped into shells, and network use during builds.
+- **System changes:** privilege commands, setuid/setgid permissions, writes
+  outside `$pkgdir`, and package-manager commands in live-system contexts.
+- **Package metadata:** install-script references, added install scripts, pacman
+  hooks, and ELF files added directly to AUR metadata.
+- **Dependencies:** additions, removals, and group changes in `PKGBUILD` and
+  `.SRCINFO`, including likely AUR dependencies when detectable.
 
-## Output
+## Baselines and cache
 
-By default, findings are grouped by severity:
+`updates` compares candidate metadata with a cached baseline and leaves existing
+baselines unchanged. On first use, it tries to reconstruct the installed version
+from AUR history. If that is unavailable, it reports that only current metadata
+was scanned and no update diff was reviewed.
 
-```text
-HIGH
-- PKGBUILD:5 checksum-skip          Checksum verification skipped
-- PKGBUILD:9 network-in-build       Network activity inside build function
+`baseline status` reads the cache and queries installed versions; it does not
+discover new AUR updates. The usual states are:
 
-MEDIUM
-- PKGBUILD:6 install-script         Install script referenced
+| State | Meaning |
+|---|---|
+| `pending` | Candidate metadata is cached; the baseline version is still installed. |
+| `ready` | The candidate version is installed; its baseline can be checked for refresh. |
+| `current` | Installed, baseline, and cached reviewed versions agree. |
 
-Summary: HIGH 2, MEDIUM 1, LOW 0
-Verdict: manual review strongly recommended.
-```
+`Current` does not mean AUR has no newer release. Run `updates` to discover it.
 
-Use `--verbose` to include matched source lines and rule hints.
-For source and checksum comparison findings, verbose output also includes old and new values.
+Refresh advances a baseline only when the installed version matches the reviewed
+candidate and its analysis is complete. Findings block refresh unless explicitly
+accepted with `--force`; incomplete analysis remains blocked even with that flag.
+After a partial update, only matching packages advance. Refresh also works from
+cached reviewed metadata when no AUR updates remain pending.
 
-Use `--explain` to add concise `What`, `Why`, and `Inspect` guidance for each
-finding without changing the default compact output.
+The cache lives at `$XDG_CACHE_HOME/aur-diff-sentinel`, falling back to
+`~/.cache/aur-diff-sentinel` when the variable is unset or empty. To use another
+location, pass `--cache-dir PATH` consistently on `updates` and baseline commands.
+It stores baseline snapshots and latest candidates, not a complete review history.
 
-When using `updates`, the output starts with an attention summary so packages
-with high- or medium-severity findings are easy to inspect first. Packages with
-no findings are still listed; skipped metadata is shown as an explicit warning.
-
-Use `updates --review-packet` to print a deterministic Markdown packet for all
-pending updates to standard output. It includes package versions, analysis
-status, findings, untrusted evidence, files identified by findings, and a
-deduplicated manual-review checklist. The packet is a review aid, not a safety
-or malware verdict. It cannot be combined with `--verbose` or `--explain`.
-
-## Development
-
-Install the development extras and run the suite from the repository root:
+For packages you have uninstalled, prune their sentinel cache entries:
 
 ```bash
-pip install -e ".[dev]"
-.venv/bin/python -m pytest
+aur-diff-sentinel baseline prune
 ```
+
+Prune prompts for a selection; `--all` selects all eligible entries. It only removes
+sentinel cache for packages confirmed no longer installed, never system packages.
+
+### Errors and recovery
+
+If fetching metadata fails for one package, the others can still be reviewed.
+Incomplete analysis returns `2` and blocks the affected refresh. External helper,
+`pacman`, and Git calls have a fixed 60-second timeout.
+
+Resolve the reported cause and rerun the command. Other eligible baselines may
+already have refreshed, so check status first. `--force` cannot bypass incomplete
+analysis or an installed-version mismatch.
+
+For cache write or rollback errors, preserve the cache and inspect the reported
+paths before attempting repair. Deleting it loses your baseline snapshots.
+Prune removes entries for uninstalled packages; it does not repair active baselines.
 
 ## Exit codes
 
-`0` no findings, `1` findings found, `2` operational error or incomplete analysis.
+For local scans and `updates`:
+
+| Code | Meaning |
+|---|---|
+| `0` | Complete analysis, no findings. |
+| `1` | Findings detected. |
+| `2` | Operational error or incomplete analysis, even if findings also exist. |
+
+`baseline refresh` also returns `2` when findings block refresh. A successful
+refresh with explicitly accepted findings (`--force`) can return `1`. A package
+left pending because its installed version does not match is not itself an error.
+
+`baseline status` returns `0` for a generated report, including unknown or incomplete
+entries. Read the reported states; the exit code does not mean every baseline is current.
 
 ## Limits
 
-This is a review aid, not a malware detector.
+No findings means only that no configured patterns were detected in the available
+analysis. Manual review is still required.
 
-No findings means only that no obvious configured patterns were detected. Manual
-review is still required.
+- The scanner uses regexes and lightweight context, not a full Bash parser;
+  it can produce false positives and miss subtle or obfuscated behavior.
+- Source, checksum, and dependency comparisons support limited metadata syntax.
+- `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
+- Downloaded archives and upstream binaries are not inspected. A matching checksum
+  does not establish that their contents are trustworthy.
 
-Important limits:
+## Compatibility target for 1.x
 
-- it uses regexes and lightweight context, not a full Bash parser
-- it can produce false positives
-- it can miss subtle or heavily obfuscated shell logic
-- it only compares simple source and checksum arrays
-- checksum consistency checks are conservative and diff-focused
-- it relies on `paru` or `yay` only for update discovery
-- `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged
-- it does not inspect downloaded source archives
-- it does not install, build, or update packages
-- `baseline prune` removes only this tool's cached metadata
-- it does not prove that a package is safe
+Starting with 1.0, the stable contract will cover existing CLI commands and options,
+documented exit-code meanings, and cache safety: scans do not advance existing
+baselines, refresh requires matching installed versions and complete analysis,
+and prune removes only sentinel cache for confirmed uninstalled packages.
+Incompatible changes require a major release. Cache format changes must preserve
+baseline snapshots or provide an explicit migration path.
+
+Rule IDs retain their meaning. Detection coverage and severity assignments may
+evolve through documented, tested corrections. HIGH, MEDIUM, and LOW express review
+attention, never a safety verdict. Internal Python APIs and exact report prose,
+whitespace, and Markdown layout are not stable interfaces; human-readable reports
+are not a machine-readable protocol.
+
+## Development
+
+With the virtualenv activated, install development extras and run checks from
+the repository root:
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest
+python -m pip check
+```
+
+Tests use synthetic fixtures, injected commands, and temporary local Git repositories.
+They do not require live AUR queries or package updates.
+
+Standard installation uses build isolation to provision build tools. If you choose
+`--no-build-isolation`, you must supply those tools yourself, including setuptools.
+`--version` reads installed distribution metadata: reinstall after a release-version
+change. If the distribution is not installed, the source CLI reports `unknown`.
