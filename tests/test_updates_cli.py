@@ -4,6 +4,7 @@ import io
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+from aur_diff_sentinel.baseline_status import BaselineState, scan_baseline_status
 from aur_diff_sentinel.cache import AurCache
 from aur_diff_sentinel.cli import run
 from aur_diff_sentinel.models import Severity
@@ -14,6 +15,64 @@ from tests.helpers import TempRootTestCase, finding, reviewed_cache, write_cache
 
 
 class UpdatesCliTests(TempRootTestCase):
+    def test_status_unreadable_candidate_is_incomplete_and_read_only(self) -> None:
+        for kind in ("missing", "unparseable", "invalid-utf8"):
+            for installed in ("1.0-1", "1.2-1"):
+                with self.subTest(kind=kind, installed=installed):
+                    cache = AurCache(self.root / f"{kind}-{installed}")
+                    write_cached_pair(cache, "example-bin", ("1.0", "1"), ("1.1", "1"))
+                    for filename in ("PKGBUILD", ".SRCINFO"):
+                        path = cache.latest_dir("example-bin") / filename
+                        if kind == "missing":
+                            if path.exists():
+                                path.unlink()
+                        else:
+                            path.write_bytes(b"\xff" if kind == "invalid-utf8" else b"# no version\n")
+                    def snapshot():
+                        return {p.relative_to(cache.root): (p.read_bytes(), p.stat().st_mtime_ns)
+                                for p in cache.root.rglob("*") if p.is_file()}
+                    before = snapshot()
+                    status = InstalledPackageStatus("example-bin", version=installed)
+                    items = scan_baseline_status(cache, install_status_getter=lambda _: status)
+                    self.assertEqual(items[0].state, BaselineState.INCOMPLETE)
+                    self.assertIsNone(items[0].reviewed_version)
+                    self.assertEqual(items[0].baseline_version, "1.0-1")
+                    self.assertEqual(items[0].installed_version, installed)
+                    with patch("aur_diff_sentinel.baseline_status.query_installed_package", return_value=status):
+                        code, stdout, stderr = self.run_cli(["baseline", "status", "--cache-dir", str(cache.root)])
+                    self.assertEqual((code, stderr), (0, ""))
+                    self.assertIn("Incomplete cache:", stdout)
+                    self.assertIn("reviewed metadata version could not be determined", stdout)
+                    self.assertNotIn("Current:", stdout)
+                    self.assertEqual(snapshot(), before)
+
+    def test_status_candidate_fallback_and_install_status_precedence(self) -> None:
+        cache = AurCache(self.root)
+        write_cached_pair(cache, "example-bin", ("1.0", "1"), ("1.0", "1"))
+        (cache.latest_dir("example-bin") / ".SRCINFO").write_bytes(b"\xff")
+        installed = InstalledPackageStatus("example-bin", version="1.0-1")
+        self.assertEqual(scan_baseline_status(cache, install_status_getter=lambda _: installed)[0].state,
+                         BaselineState.CURRENT)
+        (cache.latest_dir("example-bin") / "PKGBUILD").write_bytes(b"\xff")
+        for status, expected in (
+            (InstalledPackageStatus("example-bin", missing=True), BaselineState.NOT_INSTALLED),
+            (InstalledPackageStatus("example-bin", error="query failed"), BaselineState.UNKNOWN),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(scan_baseline_status(cache, install_status_getter=lambda _: status)[0].state, expected)
+
+    def test_help_describes_cached_refresh_and_noninteractive_prune(self) -> None:
+        for args, phrase in (
+            (["--help"], "refresh matching installed baselines from reviewed metadata"),
+            (["baseline", "--help"], "refresh matching installed baselines from reviewed metadata"),
+            (["baseline", "refresh", "--help"], "Works with cached reviewed metadata even when no AUR updates are pending."),
+            (["baseline", "prune", "--help"], "without prompting for confirmation"),
+        ):
+            with self.subTest(args=args):
+                code, stdout, stderr = self.run_cli(args)
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(phrase, " ".join(stdout.split()))
+
     def run_cli(self, argv: list[str], stdin_text: str = "") -> tuple[int, str, str]:
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -401,6 +460,12 @@ class UpdatesCliTests(TempRootTestCase):
                 for package in ("missing-a", "missing-b"):
                     self.assertEqual(cache.baseline_dir(package).exists(), package not in removed)
                 self.assertTrue(cache.baseline_dir("installed-pkg").exists())
+                if name == "all":
+                    self.assertNotIn("Select packages", stdout)
+                    self.assertNotIn("[y/N]", stdout)
+                else:
+                    self.assertIn("Select packages", stdout)
+                    self.assertIn("[y/N]", stdout)
 
     def test_baseline_prune_reports_unknown_status_without_pruning(self) -> None:
         cache = self.seed_prune_packages("unknown-pkg")

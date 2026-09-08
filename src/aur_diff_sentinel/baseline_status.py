@@ -68,16 +68,14 @@ def scan_baseline_status(
             continue
 
         if reviewed is None:
-            state = BaselineState.CURRENT if status.version == baseline else BaselineState.INCOMPLETE
-            note = None if state is BaselineState.CURRENT else "reviewed metadata version could not be determined"
             items.append(
                 BaselineStatusItem(
                     package,
-                    state,
+                    BaselineState.INCOMPLETE,
                     baseline,
-                    baseline if state is BaselineState.CURRENT else None,
+                    None,
                     status.version,
-                    note,
+                    "reviewed metadata version could not be determined",
                 )
             )
             continue

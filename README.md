@@ -138,6 +138,8 @@ discover new AUR updates. The usual states are:
 | `current` | Installed, baseline, and cached reviewed versions agree. |
 
 `Current` does not mean AUR has no newer release. Run `updates` to discover it.
+If the candidate version cannot be determined, an installed package appears in
+`Incomplete cache`, even when its installed version matches the baseline.
 
 Refresh advances a baseline only when the installed version matches the reviewed
 candidate and its analysis is complete. Findings block refresh unless explicitly
@@ -156,7 +158,8 @@ For packages you have uninstalled, prune their sentinel cache entries:
 aur-diff-sentinel baseline prune
 ```
 
-Prune prompts for a selection; `--all` selects all eligible entries. It only removes
+Prune prompts for a selection and confirmation; `--all` directly removes all
+eligible entries without prompting for confirmation. It only removes
 sentinel cache for packages confirmed no longer installed, never system packages.
 
 ### Errors and recovery

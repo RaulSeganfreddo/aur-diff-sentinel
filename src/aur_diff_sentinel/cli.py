@@ -36,7 +36,7 @@ Highlight suspicious patterns in AUR PKGBUILDs, diffs, and pending AUR updates.
 
 commands:
   updates           review pending AUR updates without installing them
-  baseline refresh  refresh review baselines after accepting reviewed metadata
+  baseline refresh  refresh matching installed baselines from reviewed metadata
   baseline status   show reviewed baseline status without changing cache
   baseline prune    remove sentinel cache for packages no longer installed
 
@@ -98,7 +98,8 @@ def build_baseline_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="baseline_command", required=True)
     refresh = subparsers.add_parser(
         "refresh",
-        help="refresh review baselines for pending AUR updates",
+        help="refresh matching installed baselines from reviewed metadata",
+        description="Works with cached reviewed metadata even when no AUR updates are pending.",
     )
     _add_helper_option(refresh)
     _add_cache_option(refresh)
@@ -111,7 +112,7 @@ def build_baseline_parser() -> argparse.ArgumentParser:
     prune.add_argument(
         "--all",
         action="store_true",
-        help="prune all cached reviewed packages that are no longer installed",
+        help="prune all eligible cache entries without prompting for confirmation",
     )
     return parser
 
