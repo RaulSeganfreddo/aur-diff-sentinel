@@ -123,6 +123,11 @@ baselines unchanged. On first use, it tries to reconstruct the installed version
 from AUR history. If that is unavailable, it reports that only current metadata
 was scanned and no update diff was reviewed.
 
+An operational error while reconstructing history instead marks that package's
+analysis incomplete; no partial baseline is saved. Other packages can still be
+reviewed. During refresh, cached packages without readable versions are reported
+as incomplete and left unchanged, even with `--force`.
+
 `baseline status` reads the cache and queries installed versions; it does not
 discover new AUR updates. The usual states are:
 

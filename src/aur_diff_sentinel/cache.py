@@ -83,7 +83,7 @@ class AurCache:
             return None
         try:
             version = version_file.read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
         return version or None
 
@@ -166,13 +166,19 @@ def find_commit_for_version(
 ) -> str | None:
     result = runner(["git", "-C", str(repo_dir), "rev-list", "HEAD"])
     if result.returncode != 0:
-        return None
+        raise RuntimeError("failed to enumerate baseline history")
 
     for commit in result.stdout.splitlines():
+        tree = runner(["git", "-C", str(repo_dir), "ls-tree", "--name-only", commit])
+        if tree.returncode != 0:
+            raise RuntimeError(f"failed to list baseline commit {commit}")
+        available = set(tree.stdout.splitlines())
         for path in (".SRCINFO", "PKGBUILD"):
+            if path not in available:
+                continue
             file_result = runner(["git", "-C", str(repo_dir), "show", f"{commit}:{path}"])
             if file_result.returncode != 0:
-                continue
+                raise RuntimeError(f"failed to read baseline metadata {commit}:{path}")
             if metadata_version(file_result.stdout) == version:
                 return commit
 
@@ -197,7 +203,7 @@ def snapshot_commit(
             continue
         file_result = runner(["git", "-C", str(repo_dir), "show", f"{commit}:{relative_path}"])
         if file_result.returncode != 0:
-            continue
+            raise RuntimeError(f"failed to read baseline metadata {commit}:{relative_path}")
         destination = target / relative_path
         _ensure_path_within(destination, target)
         destination.parent.mkdir(parents=True, exist_ok=True)

@@ -170,7 +170,8 @@ class UpdateWorkflowTests(TempRootTestCase):
         result = review_updates([update], cache)
         self.assertIn("aur-metadata-elf-added", {finding.rule_id for finding in result.findings})
 
-    def test_updates_without_baseline_report_oversized_pkgbuild(self) -> None:
+    @patch("aur_diff_sentinel.cache.find_commit_for_version", return_value=None)
+    def test_updates_without_baseline_report_oversized_pkgbuild(self, _history) -> None:
         def fetcher(_update: AurUpdate, target: Path) -> None:
             target.mkdir(parents=True)
             (target / "PKGBUILD").write_text("x" * (MAX_METADATA_SCAN_BYTES + 1), encoding="utf-8")
@@ -235,7 +236,8 @@ class UpdateWorkflowTests(TempRootTestCase):
         self.assertTrue(result.analysis_incomplete)
         self.assertIn("pkgver=9.9", (cache.latest_dir("broken-pkg") / "PKGBUILD").read_text(encoding="utf-8"))
 
-    def test_update_batch_continues_after_multiple_fetch_failures(self) -> None:
+    @patch("aur_diff_sentinel.cache.find_commit_for_version", return_value=None)
+    def test_update_batch_continues_after_multiple_fetch_failures(self, _history) -> None:
         updates = [
             AurUpdate("broken-a", "1.0-1", "1.1-1"),
             AurUpdate("broken-b", "2.0-1", "2.1-1"),
@@ -338,7 +340,8 @@ class UpdateWorkflowTests(TempRootTestCase):
         self.assertEqual(checked, ["custom-lib"])
         self.assertIn("aur-dependency-added", {finding.rule_id for finding in result.findings})
 
-    def test_missing_baseline_scans_latest_without_initializing_to_latest(self) -> None:
+    @patch("aur_diff_sentinel.cache.find_commit_for_version", return_value=None)
+    def test_missing_baseline_scans_latest_without_initializing_to_latest(self, _history) -> None:
         update = AurUpdate("example-bin", "1.0-1", "1.1-1")
         cache = AurCache(self.root, fetcher=fixture_fetcher("1.1", "1", "sha256sums=('SKIP')"))
         result = review_updates([update], cache)
@@ -346,7 +349,8 @@ class UpdateWorkflowTests(TempRootTestCase):
         self.assertFalse(cache.has_baseline(update.package))
         self.assertIn("no update diff was reviewed", " ".join(result.reviews[0].notes).lower())
 
-    def test_missing_baseline_scans_hook_and_custom_install_files(self) -> None:
+    @patch("aur_diff_sentinel.cache.find_commit_for_version", return_value=None)
+    def test_missing_baseline_scans_hook_and_custom_install_files(self, _history) -> None:
         cases = (
             (
                 "hook",

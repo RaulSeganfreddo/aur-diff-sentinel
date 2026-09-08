@@ -37,6 +37,8 @@ def default_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
             text=True,
             timeout=COMMAND_TIMEOUT_SECONDS,
         )
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"cannot decode output from {command[0]}") from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{command[0]} timed out after {COMMAND_TIMEOUT_SECONDS} seconds") from exc
     except OSError as exc:

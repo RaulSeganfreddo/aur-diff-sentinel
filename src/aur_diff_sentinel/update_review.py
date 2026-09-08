@@ -77,7 +77,16 @@ def review_updates(
         baseline_available = cache.has_baseline(update.package)
 
         if not baseline_available:
-            if cache.initialize_baseline_from_installed_version(update, latest_dir):
+            try:
+                initialized = cache.initialize_baseline_from_installed_version(update, latest_dir)
+            except CacheMutationError:
+                raise
+            except RuntimeError as exc:
+                review.analysis_errors.append(f"baseline reconstruction failed: {exc}")
+                review.notes.append("Review baseline was not reconstructed; candidate metadata was not analyzed.")
+                reviews.append(review)
+                continue
+            if initialized:
                 baseline_available = True
                 review.notes.append(
                     f"Initialized review baseline for installed version {update.old_version}."
@@ -164,6 +173,17 @@ def _refresh_candidates(
         baseline_version = cache.baseline_version(package)
         latest_version = cache.latest_version(package)
         if baseline_version is None or latest_version is None:
+            errors = []
+            if baseline_version is None:
+                errors.append("cached baseline version could not be determined")
+            if latest_version is None:
+                errors.append("cached candidate version could not be determined")
+            candidates.append(PackageReview(
+                update=AurUpdate(package, baseline_version or "unknown", latest_version or "unknown"),
+                analysis_errors=errors,
+                notes=["Review baseline was not refreshed."],
+                refresh_blocked=True,
+            ))
             continue
         candidates.append(
             RefreshCandidate(
