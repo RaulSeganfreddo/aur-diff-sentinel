@@ -205,9 +205,9 @@ analysis. Manual review is still required.
 - Downloaded archives and upstream binaries are not inspected. A matching checksum
   does not establish that their contents are trustworthy.
 
-## Compatibility target for 1.x
+## Compatibility for 1.x
 
-Starting with 1.0, the stable contract will cover existing CLI commands and options,
+Starting with 1.0, the stable contract covers existing CLI commands and options,
 documented exit-code meanings, and cache safety: scans do not advance existing
 baselines, refresh requires matching installed versions and complete analysis,
 and prune removes only sentinel cache for confirmed uninstalled packages.
