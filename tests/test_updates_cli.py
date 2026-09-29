@@ -343,6 +343,33 @@ class UpdatesCliTests(TempRootTestCase):
         self.assertIn("Review baselines refreshed: 1", stdout)
         self.assertEqual(cache.baseline_version("example-bin"), "1.1-1")
 
+    def test_baseline_refresh_bootstraps_latest_only_cached_package(self) -> None:
+        cache = AurCache(self.root)
+        write_metadata(cache.latest_dir("example-bin"), "example-bin", "1.1", "1")
+        exit_code, stdout, stderr = self.run_review(
+            ["baseline", "refresh", "--cache-dir", str(self.root)],
+            cache,
+            [],
+            installed="1.1-1",
+        )
+        self.assertEqual((exit_code, stderr), (0, ""))
+        self.assertIn("Review baselines refreshed: 1", stdout)
+        self.assertEqual(cache.baseline_version("example-bin"), "1.1-1")
+
+    def test_baseline_refresh_bootstrap_blocked_by_analysis_error_returns_two(self) -> None:
+        cache = AurCache(self.root)
+        write_metadata(cache.latest_dir("example-bin"), "example-bin", "1.1", "1")
+        (cache.latest_dir("example-bin") / "example.install").write_bytes(b"\xff")
+        exit_code, stdout, stderr = self.run_review(
+            ["baseline", "refresh", "--force", "--cache-dir", str(self.root)],
+            cache,
+            [],
+            installed="1.1-1",
+        )
+        self.assertEqual((exit_code, stderr), (2, ""))
+        self.assertIn("Analysis incomplete.", stdout)
+        self.assertFalse(cache.has_baseline("example-bin"))
+
     def test_baseline_status_reports_no_cached_baselines(self) -> None:
         exit_code, stdout, stderr = self.run_cli(["baseline", "status", "--cache-dir", str(self.root)])
         self.assertEqual((exit_code, stderr), (0, ""))
@@ -398,6 +425,40 @@ class UpdatesCliTests(TempRootTestCase):
             "No packages were updated.",
         ):
             self.assertIn(text, stdout)
+
+    def test_baseline_status_reports_cached_candidates_without_a_baseline(self) -> None:
+        cache = AurCache(self.root)
+        write_metadata(cache.latest_dir("uninitialized-pkg"), "uninitialized-pkg", "1.1", "1")
+        write_metadata(cache.latest_dir("not-installed-pkg"), "not-installed-pkg", "2.0", "1")
+
+        def snapshot():
+            return {
+                p.relative_to(cache.root): (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in cache.root.rglob("*")
+                if p.is_file()
+            }
+
+        before = snapshot()
+        statuses = {
+            "uninitialized-pkg": InstalledPackageStatus("uninitialized-pkg", version="1.1-1"),
+            "not-installed-pkg": InstalledPackageStatus(
+                "not-installed-pkg", missing=True, error="package was not found"
+            ),
+        }
+        with patch("aur_diff_sentinel.baseline_status.query_installed_package", side_effect=statuses.__getitem__):
+            exit_code, stdout, stderr = self.run_cli(["baseline", "status", "--cache-dir", str(cache.root)])
+        self.assertEqual((exit_code, stderr), (0, ""))
+        for text in (
+            "Cached baselines: 2",
+            "Cached without a baseline:",
+            "- uninitialized-pkg: installed 1.1-1, reviewed 1.1-1",
+            "- not-installed-pkg: reviewed 2.0-1; package was not found",
+            "If the installed version matches the reviewed version, baseline refresh can",
+            "aur-diff-sentinel baseline refresh",
+            "No packages were updated.",
+        ):
+            self.assertIn(text, stdout)
+        self.assertEqual(snapshot(), before)
 
     def test_baseline_status_omits_hints_without_actionable_groups(self) -> None:
         cache = AurCache(self.root)
@@ -467,6 +528,64 @@ class UpdatesCliTests(TempRootTestCase):
                     self.assertIn("Select packages", stdout)
                     self.assertIn("[y/N]", stdout)
 
+    def test_review_packet_neutralizes_control_and_bidi_characters_in_evidence(self) -> None:
+        update = AurUpdate("example-bin", "1.0-1", "1.1-1")
+        dangerous_finding = finding(
+            "checksum-skip-added",
+            Severity.HIGH,
+            old_value="abc",
+            new_value="'SKIP' # \x1b[2K‮looks fine",
+        )
+        result = UpdateReviewResult(
+            [PackageReview(update, findings=[dangerous_finding])]
+        )
+        with patch("aur_diff_sentinel.cli.discover_updates", return_value=[update]), patch(
+            "aur_diff_sentinel.cli.review_updates", return_value=result
+        ):
+            exit_code, stdout, stderr = self.run_cli(["updates", "--review-packet"])
+
+        self.assertEqual((exit_code, stderr), (1, ""))
+        self.assertTrue(stdout.startswith("# aur-diff-sentinel review packet\n"))
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("‮", stdout)
+        self.assertIn("\\x1b", stdout)
+        self.assertIn("\\u202e", stdout)
+
+    def test_baseline_status_neutralizes_dangerous_version_from_srcinfo(self) -> None:
+        cache = AurCache(self.root)
+        write_cached_pair(cache, "example-bin", ("1.0", "1"), ("1.0", "1"))
+        (cache.latest_dir("example-bin") / ".SRCINFO").write_text(
+            "pkgbase = example-bin\n"
+            "\tpkgver = 1.1\x1b[2K‮\n"
+            "\tpkgrel = 1\n",
+            encoding="utf-8",
+        )
+        installed = InstalledPackageStatus("example-bin", version="1.2-1")
+        with patch("aur_diff_sentinel.baseline_status.query_installed_package", return_value=installed):
+            exit_code, stdout, stderr = self.run_cli(["baseline", "status", "--cache-dir", str(self.root)])
+
+        self.assertEqual((exit_code, stderr), (0, ""))
+        self.assertIn("Installed not reviewed:", stdout)
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("‮", stdout)
+        self.assertIn("\\x1b", stdout)
+        self.assertIn("\\u202e", stdout)
+
+    def test_operational_error_stderr_is_neutralized(self) -> None:
+        with patch(
+            "aur_diff_sentinel.cli.discover_updates",
+            side_effect=RuntimeError("helper failed \x1b[2K‮hidden"),
+        ):
+            exit_code, stdout, stderr = self.run_cli(["updates"])
+
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("aur-diff-sentinel:", stderr)
+        self.assertNotIn("\x1b", stderr)
+        self.assertNotIn("‮", stderr)
+        self.assertIn("\\x1b", stderr)
+        self.assertIn("\\u202e", stderr)
+
     def test_baseline_prune_reports_unknown_status_without_pruning(self) -> None:
         cache = self.seed_prune_packages("unknown-pkg")
         status = InstalledPackageStatus("unknown-pkg", error="pacman database error")
@@ -479,3 +598,48 @@ class UpdatesCliTests(TempRootTestCase):
         self.assertIn("unknown-pkg: pacman database error", stdout)
         self.assertTrue(cache.baseline_dir("unknown-pkg").exists())
         self.assertTrue(cache.latest_dir("unknown-pkg").exists())
+
+    def test_updates_blocks_on_newline_in_metadata_filename_without_forging_report_lines(self) -> None:
+        # A package-controlled file name containing "\n" must never be able to
+        # forge extra report lines (e.g. a fake "Summary:" line): it must be
+        # an analysis error (exit 2), not silently analyzed or copied.
+        update, cache = reviewed_cache(self.root)
+
+        def fetcher(_update: AurUpdate, target) -> None:
+            write_metadata(target, "example-bin", "1.1", "1")
+            (target / "x\nSummary: HIGH 0, MEDIUM 0, LOW 0").write_text("harmless\n", encoding="utf-8")
+
+        cache.fetcher = fetcher
+        exit_code, stdout, stderr = self.run_review(["updates"], cache, [update])
+        self.assertEqual((exit_code, stderr), (2, ""))
+        self.assertIn("Analysis incomplete.", stdout)
+        # The forged text must stay embedded (escaped) inside the single
+        # warning line naming the unsafe path, never break out onto its own
+        # line the way a raw embedded "\n" would.
+        self.assertNotIn("\nSummary: HIGH 0, MEDIUM 0, LOW 0\n", stdout)
+        self.assertFalse(
+            any(line.startswith("Summary:") for line in stdout.splitlines()),
+            "no genuine findings summary should exist for this package",
+        )
+
+    def test_baseline_prune_removes_latest_only_package_confirmed_not_installed(self) -> None:
+        cache = AurCache(self.root)
+        write_metadata(cache.latest_dir("orphan-pkg"), "orphan-pkg", "1.0", "1")
+        write_metadata(cache.latest_dir("unknown-status-pkg"), "unknown-status-pkg", "1.0", "1")
+
+        def status(package: str) -> InstalledPackageStatus:
+            if package == "orphan-pkg":
+                return InstalledPackageStatus(package, missing=True, error="package was not found")
+            return InstalledPackageStatus(package, error="pacman database error")
+
+        with patch("aur_diff_sentinel.baseline_prune.query_installed_package", side_effect=status):
+            exit_code, stdout, stderr = self.run_cli(
+                ["baseline", "prune", "--all", "--cache-dir", str(self.root)]
+            )
+        self.assertEqual((exit_code, stderr), (0, ""))
+        self.assertIn("Pruned sentinel cache for packages no longer installed: 1", stdout)
+        self.assertIn("- orphan-pkg", stdout)
+        self.assertIn("could not be checked", stdout)
+        self.assertIn("unknown-status-pkg: pacman database error", stdout)
+        self.assertFalse(cache.latest_dir("orphan-pkg").exists())
+        self.assertTrue(cache.latest_dir("unknown-status-pkg").exists())

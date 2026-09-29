@@ -12,10 +12,12 @@ from aur_diff_sentinel.models import Finding
 from aur_diff_sentinel.pkgbuild_diff_parser import collect_diff_arrays
 from aur_diff_sentinel.source_checksum_diff import (
     compare_source_urls,
+    dedupe_srcinfo_source_findings,
     find_added_checksum_skips,
     find_checksum_algorithm_weakening,
     find_checksum_count_mismatches,
     find_removed_checksum_arrays,
+    find_srcinfo_source_changes,
 )
 
 
@@ -38,6 +40,12 @@ def analyze_source_diff(
         dedupe_srcinfo_dependency_findings(
             findings,
             find_srcinfo_dependency_changes(text, is_aur_package=is_aur_package),
+        )
+    )
+    findings.extend(
+        dedupe_srcinfo_source_findings(
+            findings,
+            find_srcinfo_source_changes(text),
         )
     )
 

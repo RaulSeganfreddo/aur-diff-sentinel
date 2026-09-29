@@ -25,7 +25,8 @@ Verdict: manual review strongly recommended.
 ```
 
 Use `--explain` for What, Why, and Inspect guidance, or `--verbose` for matched
-lines, rule hints, and available old/new values.
+lines, rule hints, and available old/new values. Control characters from package
+content are always shown as visible escapes such as `\x1b`.
 
 ## Install from source
 
@@ -104,7 +105,8 @@ Use `aur-diff-sentinel --help` or a command's `--help` for available options.
 
 Conservative regexes and lightweight context checks cover:
 
-- **Sources:** new URLs, domain changes, and HTTPS-to-HTTP downgrades.
+- **Sources:** new URLs, domain changes, and HTTPS-to-HTTP downgrades, including
+  changes visible only in `.SRCINFO` (for example, behind a `PKGBUILD` variable).
 - **Checksums:** skipped verification, removed arrays, weaker algorithms, and
   source/checksum count mismatches, with source context for VCS cases.
 - **Execution:** `eval`, shell indirection, sourced files, inline interpreters,
@@ -121,7 +123,15 @@ Conservative regexes and lightweight context checks cover:
 `updates` compares candidate metadata with a cached baseline and leaves existing
 baselines unchanged. On first use, it tries to reconstruct the installed version
 from AUR history. If that is unavailable, it reports that only current metadata
-was scanned and no update diff was reviewed.
+was scanned and no update diff was reviewed. Once that reviewed version is
+installed, `baseline refresh` can create the missing baseline under the usual
+refresh rules. VCS packages such as `-git` usually stay scan-only, because their
+installed version is computed at build time.
+
+Unchanged files, including binaries such as icons, are skipped. Any other added
+or changed file that is not UTF-8 text, exceeds 512 KiB, is a symbolic link, or
+has control characters in its name marks analysis incomplete: content is never
+skipped silently. An added ELF file is also reported as a finding.
 
 An operational error while reconstructing history instead marks that package's
 analysis incomplete; no partial baseline is saved. Other packages can still be
@@ -136,6 +146,7 @@ discover new AUR updates. The usual states are:
 | `pending` | Candidate metadata is cached; the baseline version is still installed. |
 | `ready` | The candidate version is installed; its baseline can be checked for refresh. |
 | `current` | Installed, baseline, and cached reviewed versions agree. |
+| `uninitialized` | Reviewed metadata is cached, but no baseline exists yet. |
 
 `Current` does not mean AUR has no newer release. Run `updates` to discover it.
 If the candidate version cannot be determined, an installed package appears in
@@ -201,6 +212,11 @@ analysis. Manual review is still required.
 - The scanner uses regexes and lightweight context, not a full Bash parser;
   it can produce false positives and miss subtle or obfuscated behavior.
 - Source, checksum, and dependency comparisons support limited metadata syntax.
+- Some shell constructs can be missed: a diff that changes only one line of a
+  multi-line (`\`) command, here-documents, and pipelines nested in a
+  substitution such as `x=$(curl … | bash)`.
+- In `--diff` mode, function context comes only from the lines inside each hunk;
+  `updates` uses the full candidate file.
 - `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
 - Downloaded archives and upstream binaries are not inspected. A matching checksum
   does not establish that their contents are trustworthy.
@@ -219,6 +235,9 @@ evolve through documented, tested corrections. HIGH, MEDIUM, and LOW express rev
 attention, never a safety verdict. Internal Python APIs and exact report prose,
 whitespace, and Markdown layout are not stable interfaces; human-readable reports
 are not a machine-readable protocol.
+
+Detection corrections can add findings for input that previously produced none,
+so the same package can move from exit code `0` to `1` after an upgrade.
 
 ## Development
 

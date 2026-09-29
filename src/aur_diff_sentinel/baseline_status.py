@@ -16,6 +16,7 @@ class BaselineState(StrEnum):
     READY = "ready"
     PENDING = "pending"
     UNREVIEWED = "unreviewed"
+    UNINITIALIZED = "uninitialized"
     NOT_INSTALLED = "not-installed"
     UNKNOWN = "unknown"
     INCOMPLETE = "incomplete"
@@ -90,6 +91,29 @@ def scan_baseline_status(
             state = BaselineState.UNREVIEWED
         items.append(BaselineStatusItem(package, state, baseline, reviewed, status.version))
 
+    for package in cache.cached_candidate_packages():
+        reviewed = cache.latest_version(package)
+        if reviewed is None:
+            items.append(
+                BaselineStatusItem(
+                    package,
+                    BaselineState.INCOMPLETE,
+                    note="candidate metadata version could not be determined",
+                )
+            )
+            continue
+
+        status = get_status(package)
+        items.append(
+            BaselineStatusItem(
+                package,
+                BaselineState.UNINITIALIZED,
+                reviewed_version=reviewed,
+                installed_version=status.version,
+                note=status.error if status.version is None else None,
+            )
+        )
+
     return items
 
 
@@ -105,6 +129,14 @@ GROUPS = (
     ),
     (BaselineState.PENDING, "Pending reviewed metadata:", ()),
     (BaselineState.UNREVIEWED, "Installed not reviewed:", ()),
+    (
+        BaselineState.UNINITIALIZED,
+        "Cached without a baseline:",
+        (
+            "If the installed version matches the reviewed version, baseline refresh can "
+            "initialize it: aur-diff-sentinel baseline refresh",
+        ),
+    ),
     (
         BaselineState.NOT_INSTALLED,
         "Not installed:",
@@ -140,6 +172,11 @@ def _format_item(item: BaselineStatusItem) -> str:
         return f"- {item.package}: installed {item.installed_version}, baseline {item.baseline_version}"
     if item.state is BaselineState.NOT_INSTALLED:
         return f"- {item.package}: baseline {item.baseline_version}, reviewed {item.reviewed_version}"
+    if item.state is BaselineState.UNINITIALIZED:
+        if item.installed_version is None:
+            fallback = item.note or "installed package status could not be determined"
+            return f"- {item.package}: reviewed {item.reviewed_version}; {fallback}"
+        return f"- {item.package}: installed {item.installed_version}, reviewed {item.reviewed_version}"
     if item.state in {BaselineState.UNKNOWN, BaselineState.INCOMPLETE}:
         fallback = (
             "installed package status could not be determined"

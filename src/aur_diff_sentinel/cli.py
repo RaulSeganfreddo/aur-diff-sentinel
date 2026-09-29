@@ -20,7 +20,12 @@ from aur_diff_sentinel.baseline_prune import (
 from aur_diff_sentinel.baseline_status import format_baseline_status, scan_baseline_status
 from aur_diff_sentinel.cache import AurCache
 from aur_diff_sentinel.provider import discover_updates
-from aur_diff_sentinel.report import format_findings, format_review_packet, format_update_review
+from aur_diff_sentinel.report import (
+    format_findings,
+    format_review_packet,
+    format_update_review,
+    terminal_safe,
+)
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.update_review import refresh_reviewed_baselines, review_updates
 
@@ -53,6 +58,16 @@ update output:
 """
 
 COMMANDS = ("updates", "baseline")
+
+
+def _emit(text: str, *, file: TextIO) -> None:
+    """Print output after neutralizing terminal control/format characters."""
+    print(terminal_safe(text), file=file)
+
+
+def _write(text: str, *, file: TextIO) -> None:
+    """Write a prompt fragment (no trailing newline) with the same safety pass."""
+    file.write(terminal_safe(text))
 
 
 def _add_display_options(parser: argparse.ArgumentParser) -> None:
@@ -129,10 +144,10 @@ def run(
     argv = list(sys.argv[1:] if argv is None else argv)
 
     if argv and argv[0] in {"-h", "--help"}:
-        print(MAIN_HELP, file=stdout)
+        _emit(MAIN_HELP, file=stdout)
         return 0
     if argv == ["--version"]:
-        print(f"aur-diff-sentinel {_installed_distribution_version()}", file=stdout)
+        _emit(f"aur-diff-sentinel {_installed_distribution_version()}", file=stdout)
         return 0
 
     if argv and argv[0] in COMMANDS:
@@ -144,7 +159,7 @@ def run(
             return int(exc.code or 0)
     if argv and _looks_like_command_typo(argv[0]):
         suggestion = difflib.get_close_matches(argv[0], COMMANDS, n=1)[0]
-        print(
+        _emit(
             f"aur-diff-sentinel: unknown command '{argv[0]}'; did you mean '{suggestion}'?",
             file=stderr,
         )
@@ -158,12 +173,12 @@ def run(
     path = Path(args.path)
 
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
     except OSError as exc:
-        print(f"aur-diff-sentinel: cannot read {path}: {exc}", file=stderr)
+        _emit(f"aur-diff-sentinel: cannot read {path}: {exc}", file=stderr)
         return 2
     except UnicodeDecodeError as exc:
-        print(f"aur-diff-sentinel: cannot decode {path} as UTF-8: {exc}", file=stderr)
+        _emit(f"aur-diff-sentinel: cannot decode {path} as UTF-8: {exc}", file=stderr)
         return 2
 
     if args.diff:
@@ -171,7 +186,7 @@ def run(
     else:
         findings = scan_text(text, filename=str(path))
 
-    print(format_findings(findings, verbose=args.verbose, explain=args.explain), file=stdout)
+    _emit(format_findings(findings, verbose=args.verbose, explain=args.explain), file=stdout)
     return 1 if findings else 0
 
 
@@ -190,7 +205,7 @@ def _run_updates(
         updates = discover_updates(args.helper)
         result = review_updates(updates, AurCache(args.cache_dir))
     except RuntimeError as exc:
-        print(f"aur-diff-sentinel: {exc}", file=stderr)
+        _emit(f"aur-diff-sentinel: {exc}", file=stderr)
         return 2
 
     report = (
@@ -198,7 +213,7 @@ def _run_updates(
         if args.review_packet
         else format_update_review(result, verbose=args.verbose, explain=args.explain)
     )
-    print(report, file=stdout)
+    _emit(report, file=stdout)
     if result.analysis_incomplete:
         return 2
     return 1 if result.has_findings else 0
@@ -218,7 +233,7 @@ def _run_baseline(
 
     if args.baseline_command == "status":
         cache = AurCache(args.cache_dir)
-        print(format_baseline_status(scan_baseline_status(cache)), file=stdout)
+        _emit(format_baseline_status(scan_baseline_status(cache)), file=stdout)
         return 0
     if args.baseline_command == "prune":
         return _run_baseline_prune(args, stdout=stdout, stderr=stderr, stdin=stdin)
@@ -228,10 +243,10 @@ def _run_baseline(
         cache = AurCache(args.cache_dir)
         result = refresh_reviewed_baselines(updates, cache, force=args.force)
     except RuntimeError as exc:
-        print(f"aur-diff-sentinel: {exc}", file=stderr)
+        _emit(f"aur-diff-sentinel: {exc}", file=stderr)
         return 2
 
-    print(format_update_review(result, verbose=args.verbose, explain=args.explain), file=stdout)
+    _emit(format_update_review(result, verbose=args.verbose, explain=args.explain), file=stdout)
     if result.refresh_blocked or result.analysis_incomplete:
         return 2
     return 1 if result.has_findings else 0
@@ -244,54 +259,54 @@ def _run_baseline_prune(
     scan = scan_prune_candidates(cache)
     unknown_status = format_unknown_prune_status(scan.unknown)
     if unknown_status:
-        print(unknown_status, file=stdout)
+        _emit(unknown_status, file=stdout)
 
     if not scan.candidates:
-        print(NO_PRUNE_CANDIDATES, file=stdout)
+        _emit(NO_PRUNE_CANDIDATES, file=stdout)
         return 0
 
     selected_packages = scan.candidates if args.all else _interactive_prune_selection(
         scan.candidates, stdout=stdout, stdin=stdin
     )
     if not selected_packages:
-        print(NO_PRUNE_SELECTION, file=stdout)
+        _emit(NO_PRUNE_SELECTION, file=stdout)
         return 0
 
     try:
         result = prune_cached_packages(cache, selected_packages)
     except RuntimeError as exc:
-        print(f"aur-diff-sentinel: {exc}", file=stderr)
+        _emit(f"aur-diff-sentinel: {exc}", file=stderr)
         return 2
 
-    print(format_prune_result(result), file=stdout)
+    _emit(format_prune_result(result), file=stdout)
     return 0
 
 
 def _interactive_prune_selection(
     candidates: list[str], *, stdout: TextIO, stdin: TextIO
 ) -> list[str] | None:
-    print("Cached reviewed packages no longer installed:", file=stdout)
-    print("", file=stdout)
+    _emit("Cached reviewed packages no longer installed:", file=stdout)
+    _emit("", file=stdout)
     for index, package in enumerate(candidates, start=1):
-        print(f"{index}. {package}", file=stdout)
-    print("", file=stdout)
-    stdout.write("Select packages to prune [numbers, ranges, all, none]: ")
+        _emit(f"{index}. {package}", file=stdout)
+    _emit("", file=stdout)
+    _write("Select packages to prune [numbers, ranges, all, none]: ", file=stdout)
     stdout.flush()
     try:
         selected_indexes = parse_prune_selection(stdin.readline(), len(candidates))
     except SelectionError as exc:
-        print(f"Invalid selection: {exc}", file=stdout)
+        _emit(f"Invalid selection: {exc}", file=stdout)
         return None
 
     selected_packages = [candidates[index] for index in selected_indexes]
     if not selected_packages:
         return []
 
-    print("", file=stdout)
-    print(f"Prune sentinel cache for {len(selected_packages)} package(s)?", file=stdout)
+    _emit("", file=stdout)
+    _emit(f"Prune sentinel cache for {len(selected_packages)} package(s)?", file=stdout)
     for package in selected_packages:
-        print(f"- {package}", file=stdout)
-    stdout.write("This does not remove system packages. [y/N] ")
+        _emit(f"- {package}", file=stdout)
+    _write("This does not remove system packages. [y/N] ", file=stdout)
     stdout.flush()
     answer = stdin.readline().strip().lower()
     if answer not in {"y", "yes"}:

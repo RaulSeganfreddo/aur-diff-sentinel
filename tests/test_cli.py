@@ -4,6 +4,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.metadata import PackageNotFoundError
@@ -11,6 +12,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aur_diff_sentinel.cli import run
+from aur_diff_sentinel.report import format_findings
+from aur_diff_sentinel.scanner import scan_text
 from tests.helpers import SAMPLES
 
 class CliTests(unittest.TestCase):
@@ -121,3 +124,34 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0)
         self.assertIn("no obvious high-risk patterns", result.stdout.lower())
+
+    def test_cli_verbose_output_neutralizes_terminal_control_and_bidi_characters(self) -> None:
+        pkgbuild = (
+            "pkgname=example\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "build() {\n"
+            '  eval "$x" # \x1b[2K\x1b[1A\x1b[2K‮looks fine\n'
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "PKGBUILD"
+            path.write_text(pkgbuild, encoding="utf-8")
+            exit_code, stdout, _stderr = self.run_cli(["--verbose", str(path)])
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("eval-used", stdout)
+        self.assertIn("line:", stdout)
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("‮", stdout)
+        self.assertIn("\\x1b", stdout)
+        self.assertIn("\\u202e", stdout)
+
+    def test_ordinary_scan_output_is_unaffected_by_terminal_safety(self) -> None:
+        for path in (SAMPLES / "clean.PKGBUILD", SAMPLES / "suspicious.PKGBUILD"):
+            with self.subTest(path=path):
+                text = path.read_bytes().decode("utf-8")
+                findings = scan_text(text, filename=str(path))
+                expected = format_findings(findings) + "\n"
+                exit_code, stdout, _stderr = self.run_cli([str(path)])
+                self.assertEqual(stdout, expected)

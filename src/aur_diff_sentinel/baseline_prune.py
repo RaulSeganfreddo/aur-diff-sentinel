@@ -32,7 +32,8 @@ def scan_prune_candidates(
     install_status_getter = install_status_getter or query_installed_package
     scan = BaselinePruneScan()
 
-    for package in cache.reviewed_cached_packages():
+    packages = sorted({*cache.reviewed_cached_packages(), *cache.cached_candidate_packages()})
+    for package in packages:
         status = install_status_getter(package)
         if status.version is not None:
             continue

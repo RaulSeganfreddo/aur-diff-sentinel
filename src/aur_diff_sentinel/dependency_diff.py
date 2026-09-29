@@ -11,7 +11,13 @@ from aur_diff_sentinel.pkgbuild_diff_parser import (
     dependency_group_for,
     dependency_values_by_name,
 )
-from aur_diff_sentinel.pkgbuild_syntax import ArrayValue, dependency_group, dependency_name, is_dependency_name
+from aur_diff_sentinel.pkgbuild_syntax import (
+    ArrayValue,
+    dependency_group,
+    dependency_name,
+    is_dependency_name,
+    srcinfo_key_value,
+)
 from aur_diff_sentinel.provider import looks_like_aur_package_name
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
@@ -156,6 +162,12 @@ def find_srcinfo_dependency_changes(
     return findings
 
 
+SRCINFO_DEPENDENCY_RE = re.compile(
+    r"^\s*(depends(?:_[a-z0-9_]+)?|makedepends(?:_[a-z0-9_]+)?|"
+    r"checkdepends(?:_[a-z0-9_]+)?|optdepends(?:_[a-z0-9_]+)?)\s*=\s*(\S+)"
+)
+
+
 def srcinfo_dependency_value(
     content: str,
     filename: str | None,
@@ -163,23 +175,7 @@ def srcinfo_dependency_value(
     *,
     sign: str = "",
 ) -> ArrayValue | None:
-    if filename != ".SRCINFO" and not (filename and filename.endswith("/.SRCINFO")):
-        return None
-    match = re.match(
-        r"^\s*(depends(?:_[a-z0-9_]+)?|makedepends(?:_[a-z0-9_]+)?|checkdepends(?:_[a-z0-9_]+)?|optdepends(?:_[a-z0-9_]+)?)\s*=\s*(\S+)",
-        content,
-    )
-    if not match:
-        return None
-    return ArrayValue(
-        name=match.group(1),
-        value=match.group(2),
-        index=0,
-        line_number=line_number,
-        line_content=content,
-        filename=filename,
-        sign=sign,
-    )
+    return srcinfo_key_value(content, filename, line_number, sign=sign, pattern=SRCINFO_DEPENDENCY_RE)
 
 
 def dedupe_srcinfo_dependency_findings(

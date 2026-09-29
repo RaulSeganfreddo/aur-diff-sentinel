@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 
 from aur_diff_sentinel.correlation import sequence_findings, with_composite_findings
@@ -20,6 +20,23 @@ from aur_diff_sentinel.unified_diff import iter_diff_files
 def scan_lines(
     lines: Iterable[SourceLine],
     rules: Sequence[Rule] = RULES,
+) -> list[Finding]:
+    materialized = list(lines)
+    joined = _join_continuations(materialized)
+    findings = _scan_lines_once(joined, rules)
+    if len(joined) != len(materialized):
+        # Joining backslash continuations turns several physical lines into one
+        # logical line, which anchored rules (``^`` or after a separator) can
+        # miss when the command itself starts on a continuation line. Scan the
+        # physical reading as well and union the two: an extra finding is
+        # acceptable, a missing one is not. Exact duplicates are dropped below.
+        findings = [*findings, *_scan_lines_once(materialized, rules)]
+    return _dedupe_findings(findings)
+
+
+def _scan_lines_once(
+    lines: Iterable[SourceLine],
+    rules: Sequence[Rule],
 ) -> list[Finding]:
     findings: list[Finding] = []
 
@@ -41,7 +58,89 @@ def scan_lines(
                     )
                 )
 
-    return findings
+    return _dedupe_findings(findings)
+
+
+def _dedupe_findings(findings: list[Finding]) -> list[Finding]:
+    """Drop exact-duplicate findings, keeping the first occurrence.
+
+    ``scan_diff_text`` scans diff-added lines once under the per-hunk function
+    context and once under the full-file context (see
+    ``source_lines_from_diff``), so a context-independent rule (e.g.
+    ``curl-pipe-shell``) can otherwise match the same physical line twice.
+    """
+    seen: set[tuple[str, str | None, int, int | None, int | None, str | None]] = set()
+    deduped: list[Finding] = []
+    for finding in findings:
+        key = (
+            finding.rule_id,
+            finding.filename,
+            finding.line_number,
+            finding.diff_line_number,
+            finding.target_line_number,
+            finding.change_type,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(finding)
+    return deduped
+
+
+def _join_continuations(lines: Iterable[SourceLine]) -> list[SourceLine]:
+    """Merge backslash-continued physical lines into one logical line each.
+
+    A run of consecutive, same-file, contiguously-numbered lines ending in an
+    unescaped trailing backslash is joined into a single ``SourceLine`` anchored at
+    the first line of the run, so rules see the full logical shell command (e.g. a
+    pipeline split across lines) exactly once instead of as disconnected fragments.
+    """
+    materialized = list(lines)
+    joined: list[SourceLine] = []
+    total = len(materialized)
+    index = 0
+
+    while index < total:
+        current = materialized[index]
+        if not _ends_with_continuation(current.content):
+            joined.append(current)
+            index += 1
+            continue
+
+        parts = [_strip_continuation(current.content)]
+        cursor = index + 1
+        while cursor < total and _is_contiguous(materialized[cursor - 1], materialized[cursor]):
+            next_line = materialized[cursor]
+            if _ends_with_continuation(next_line.content):
+                parts.append(_strip_continuation(next_line.content))
+                cursor += 1
+                continue
+            parts.append(next_line.content)
+            cursor += 1
+            break
+
+        joined.append(replace(current, content=" ".join(parts)))
+        index = cursor
+
+    return joined
+
+
+def _is_contiguous(previous: SourceLine, current: SourceLine) -> bool:
+    return current.filename == previous.filename and current.line_number == previous.line_number + 1
+
+
+def _ends_with_continuation(content: str) -> bool:
+    # A line with a comment stripped from it never continues: any trailing
+    # backslash left over belonged to the comment (or to escaping whitespace
+    # immediately before it), not to a real line continuation.
+    if strip_unquoted_comment(content) != content:
+        return False
+    trailing_backslashes = len(content) - len(content.rstrip("\\"))
+    return trailing_backslashes % 2 == 1
+
+
+def _strip_continuation(content: str) -> str:
+    return content[:-1].rstrip()
 
 
 def scan_text(
@@ -78,12 +177,29 @@ def scan_diff_text(
     scriptlet_files: Collection[str] | None = None,
     is_aur_package: Callable[[str], bool] | None = None,
     include_contextual: bool | None = None,
+    new_texts: Mapping[str, str] | None = None,
 ) -> list[Finding]:
     include_contextual = rules is RULES if include_contextual is None else include_contextual
     lines = source_lines_from_diff(text, filename=filename, scriptlet_files=scriptlet_files)
     line_findings = scan_lines(lines, rules=rules)
     if include_contextual:
         line_findings.extend(sequence_findings(lines))
+    if new_texts is not None:
+        # The per-hunk tracker can miss a function header outside the diff window
+        # while the full-file tracker can be confused by a stray brace, so scan
+        # the added lines under both readings and union the findings: each
+        # reading keeps its backslash continuations contiguous, and deduping on
+        # rule/location prevents double reporting.
+        full_file_lines = source_lines_from_diff(
+            text, filename=filename, scriptlet_files=scriptlet_files, new_texts=new_texts
+        )
+        line_findings = _dedupe_findings(
+            [*line_findings, *scan_lines(full_file_lines, rules=rules)]
+        )
+        if include_contextual:
+            line_findings = _dedupe_findings(
+                [*line_findings, *sequence_findings(full_file_lines)]
+            )
     diff_findings = analyze_source_diff(text, is_aur_package=is_aur_package)
     contextual_skip_locations = {
         (finding.filename, finding.line_number)

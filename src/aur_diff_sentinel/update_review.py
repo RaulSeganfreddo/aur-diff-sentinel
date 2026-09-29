@@ -1,21 +1,31 @@
 from __future__ import annotations
 
 import functools
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from aur_diff_sentinel.cache import AurCache, CacheMutationError, read_metadata_text
+from aur_diff_sentinel.cache import (
+    MAX_METADATA_SCAN_BYTES,
+    AurCache,
+    CacheMutationError,
+    describe_rejected_metadata_path,
+    describe_unsafe_metadata_path,
+    has_unsafe_path_characters,
+    install_script_references,
+    metadata_file_paths,
+    read_metadata_text,
+    rejected_metadata_paths,
+)
 from aur_diff_sentinel.metadata_diff import analyze_metadata_tree_changes
 from aur_diff_sentinel.models import Finding
 from aur_diff_sentinel.provider import AurUpdate, is_aur_package, installed_version
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
+from aur_diff_sentinel.unified_diff import iter_diff_files
 
 
 InstalledVersionGetter = Callable[[str], str | None]
 AurPackageChecker = Callable[[str], bool]
-INSTALL_FIELD_RE = re.compile(r"^\s*install\s*=\s*['\"]?([^'\"\s#]+)", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -159,7 +169,15 @@ def _refresh_candidates(
             candidates.append(failed_review)
             continue
         assert latest_dir is not None
-        latest_version = cache.latest_version(update.package) or update.new_version
+        latest_version = cache.latest_version(update.package)
+        if latest_version is None:
+            candidates.append(PackageReview(
+                update=AurUpdate(update.package, update.old_version, update.new_version),
+                analysis_errors=["cached candidate version could not be determined"],
+                notes=["Review baseline was not refreshed."],
+                refresh_blocked=True,
+            ))
+            continue
         candidates.append(
             RefreshCandidate(
                 update=AurUpdate(update.package, update.old_version, latest_version),
@@ -188,6 +206,25 @@ def _refresh_candidates(
         candidates.append(
             RefreshCandidate(
                 update=AurUpdate(package, baseline_version, latest_version),
+                latest_dir=cache.latest_dir(package),
+            )
+        )
+
+    for package in cache.cached_candidate_packages():
+        if package in pending_packages:
+            continue
+        latest_version = cache.latest_version(package)
+        if latest_version is None:
+            candidates.append(PackageReview(
+                update=AurUpdate(package, "none", "unknown"),
+                analysis_errors=["cached candidate version could not be determined"],
+                notes=["Review baseline was not refreshed."],
+                refresh_blocked=True,
+            ))
+            continue
+        candidates.append(
+            RefreshCandidate(
+                update=AurUpdate(package, "none", latest_version),
                 latest_dir=cache.latest_dir(package),
             )
         )
@@ -221,13 +258,9 @@ def _refresh_candidate(
 ) -> PackageReview:
     update = candidate.update
     review = PackageReview(update=update)
+    has_baseline = cache.has_baseline(update.package)
 
-    if not cache.has_baseline(update.package):
-        review.notes.append("No review baseline exists for this package.")
-        review.notes.append("Review baseline was not refreshed.")
-        return review
-
-    if update.old_version == update.new_version:
+    if has_baseline and update.old_version == update.new_version:
         review.notes.append("Review baseline already matches reviewed metadata.")
         return review
 
@@ -243,9 +276,12 @@ def _refresh_candidate(
         review.notes.append("Review baseline was not refreshed.")
         return review
 
-    review.findings, review.analysis_errors = _review_metadata_changes(
-        cache, update.package, candidate.latest_dir, aur_package_checker
-    )
+    if has_baseline:
+        review.findings, review.analysis_errors = _review_metadata_changes(
+            cache, update.package, candidate.latest_dir, aur_package_checker
+        )
+    else:
+        review.findings, review.analysis_errors = _scan_latest_metadata(candidate.latest_dir)
     if review.analysis_errors:
         review.refresh_blocked = True
         review.notes.append("Review baseline was not refreshed because analysis was incomplete.")
@@ -257,9 +293,14 @@ def _refresh_candidate(
 
     cache.refresh_baseline(update, candidate.latest_dir)
     review.baseline_refreshed = True
-    review.notes.append(
-        f"Refreshed review baseline for installed version {update.new_version}."
-    )
+    if has_baseline:
+        review.notes.append(
+            f"Refreshed review baseline for installed version {update.new_version}."
+        )
+    else:
+        review.notes.append(
+            f"Initialized review baseline from reviewed metadata for installed version {update.new_version}."
+        )
     return review
 
 
@@ -270,11 +311,13 @@ def _review_metadata_changes(
     aur_package_checker: AurPackageChecker,
 ) -> tuple[list[Finding], list[str]]:
     diff_text, errors = cache.diff_baseline_to_latest(package, latest_dir)
+    scriptlet_files = install_script_references(latest_dir)
     findings = (
         scan_diff_text(
             diff_text,
-            scriptlet_files=_install_references(latest_dir),
+            scriptlet_files=scriptlet_files,
             is_aur_package=aur_package_checker,
+            new_texts=_new_texts_from_latest_dir(diff_text, latest_dir),
         )
         if diff_text
         else []
@@ -283,51 +326,134 @@ def _review_metadata_changes(
     return _dedupe_findings(findings), list(dict.fromkeys(errors))
 
 
+def _new_texts_from_latest_dir(diff_text: str, latest_dir: Path) -> dict[str, str]:
+    """Map each diff file present in ``latest_dir`` to its full new-version text.
+
+    Lets ``scan_diff_text`` derive an added line's function context from the
+    complete candidate file instead of only the diff's local hunk context.
+    Files outside ``latest_dir`` (deleted files, unreadable or oversized
+    metadata) are simply omitted; the diff-local tracker is used for them. A
+    path is also omitted, rather than trusted, unless it stays under
+    ``latest_dir`` once resolved, no component of it (including the file
+    itself) is a symlink, and it is a regular file: this is only a best-effort
+    context hint, so a diff-mentioned filename must never be allowed to read
+    an arbitrary path via a symlinked directory. The read itself is bounded to
+    ``MAX_METADATA_SCAN_BYTES + 1`` bytes rather than trusting ``stat()``
+    size, since a special file (e.g. a ``/dev/zero``-like target) can report a
+    size of 0 while still yielding unbounded content.
+    """
+    new_texts: dict[str, str] = {}
+    resolved_root = latest_dir.resolve()
+    for file in iter_diff_files(diff_text):
+        relative_path = file.new_filename
+        if not relative_path:
+            continue
+        path = Path(relative_path)
+        if path.is_absolute() or ".." in path.parts:
+            continue
+        candidate = latest_dir / path
+        if not _is_safe_candidate_file(candidate, latest_dir, resolved_root):
+            continue
+        text = _read_bounded_text(candidate)
+        if text is not None:
+            new_texts[relative_path] = text
+    return new_texts
+
+
+def _is_safe_candidate_file(candidate: Path, latest_dir: Path, resolved_root: Path) -> bool:
+    current = candidate
+    while current != latest_dir:
+        if current.is_symlink():
+            return False
+        parent = current.parent
+        if parent == current:
+            return False  # walked past the filesystem root without reaching latest_dir
+        current = parent
+    try:
+        resolved_candidate = candidate.resolve()
+    except OSError:
+        return False
+    if resolved_candidate != resolved_root and resolved_root not in resolved_candidate.parents:
+        return False
+    return candidate.is_file()
+
+
+def _read_bounded_text(path: Path) -> str | None:
+    try:
+        with path.open("rb") as file:
+            payload = file.read(MAX_METADATA_SCAN_BYTES + 1)
+    except OSError:
+        return None
+    if len(payload) > MAX_METADATA_SCAN_BYTES:
+        return None
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _scan_latest_metadata(latest_dir: Path) -> tuple[list[Finding], list[str]]:
+    """Scan a candidate tree with no review baseline yet (bootstrap/first scan).
+
+    Every allowed metadata file is treated exactly like a changed/added file in
+    ``unified_diff_dirs``: a path with unsafe characters, a symlink, and a file
+    that is not valid UTF-8 or exceeds the scan limit are all analysis errors,
+    and every readable text file is rule-scanned with the ``install=`` scriptlet
+    context. This keeps the no-baseline bootstrap scan exactly as strict as the
+    diff path, so it can never silently skip metadata content.
+    """
     findings: list[Finding] = []
-    errors: list[str] = []
-    install_references = _install_references(latest_dir)
-    for path in _metadata_scan_paths(latest_dir):
+    errors: list[str] = [
+        f"candidate metadata {_display_path(relative)}: symbolic links are not analyzed"
+        for relative in _symlinked_paths(latest_dir)
+    ]
+    errors.extend(
+        describe_rejected_metadata_path(relative)
+        for relative in rejected_metadata_paths(latest_dir)
+    )
+    scriptlet_files = install_script_references(latest_dir)
+    for path in metadata_file_paths(latest_dir):
         relative = path.relative_to(latest_dir)
+        if has_unsafe_path_characters(relative):
+            errors.append(describe_unsafe_metadata_path(relative))
+            continue
         text, error = read_metadata_text(path, relative, "candidate")
         if error:
             errors.append(error)
             continue
         findings.extend(
-            scan_text(
-                text,
-                filename=relative.as_posix(),
-                scriptlet_files=install_references,
-            )
-    )
+            scan_text(text, filename=relative.as_posix(), scriptlet_files=scriptlet_files)
+        )
+
     findings.extend(analyze_metadata_tree_changes(latest_dir / ".aur-sentinel-empty-baseline", latest_dir))
     return _dedupe_findings(findings), list(dict.fromkeys(errors))
 
 
-def _metadata_scan_paths(latest_dir: Path) -> list[Path]:
+def _display_path(relative: Path) -> str:
+    """Render a package-controlled path in a message without unsafe characters.
+
+    A name containing control/format characters (git allows ``\\n`` in file
+    names) would otherwise inject lines into the reviewer-facing report; such a
+    path is quoted instead.
+    """
+    text = relative.as_posix()
+    return repr(text) if has_unsafe_path_characters(relative) else text
+
+
+def _symlinked_paths(latest_dir: Path) -> list[Path]:
+    """Return every symlink under ``latest_dir`` (excluding ``.git``), sorted.
+
+    Bootstrapping a baseline must never silently skip a symlink: a symlink
+    would never otherwise be read and never block analysis, unlike
+    ``unified_diff_dirs``, which blocks on every symlink.
+    """
     if not latest_dir.exists():
         return []
-    install_references = _install_references(latest_dir)
-    paths: list[Path] = []
-    for path in latest_dir.rglob("*"):
-        relative_path = path.relative_to(latest_dir)
-        if ".git" in relative_path.parts or not (path.is_file() or path.is_symlink()):
-            continue
-        if (
-            path.name in {"PKGBUILD", ".SRCINFO"}
-            or path.name.endswith(".install")
-            or path.name.endswith(".hook")
-            or relative_path.as_posix() in install_references
-            or path.name in install_references
-        ):
-            paths.append(path)
-    return sorted(paths)
-
-
-def _install_references(latest_dir: Path) -> set[str]:
-    pkgbuild = latest_dir / "PKGBUILD"
-    text, error = read_metadata_text(pkgbuild, Path("PKGBUILD"), "candidate")
-    return set() if error else {match.group(1) for match in INSTALL_FIELD_RE.finditer(text)}
+    return sorted(
+        path.relative_to(latest_dir)
+        for path in latest_dir.rglob("*")
+        if path.is_symlink() and ".git" not in path.relative_to(latest_dir).parts
+    )
 
 
 def _dedupe_findings(findings: list[Finding]) -> list[Finding]:

@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aur_diff_sentinel.cache import (
-    AurCache, CacheMutationError, _replace_tree, find_commit_for_version,
+    BASELINE_VERSION_FILE, AurCache, CacheMutationError, _replace_tree, find_commit_for_version,
+    metadata_version,
 )
 from aur_diff_sentinel.cli import run
 from aur_diff_sentinel.provider import AurUpdate, default_runner
@@ -29,15 +30,20 @@ class ReleaseSafetyTests(TempRootTestCase):
             with self.subTest(failure=failure):
                 def runner(command):
                     operation = command[3]
-                    output = {"rev-list": "abc\n", "ls-tree": "PKGBUILD\n",
-                              "show": "pkgver=2\npkgrel=1\n"}[operation]
-                    self.assertNotIn("abc:.SRCINFO", command)
+                    output = {"rev-list": "abc\n", "ls-tree": "PKGBUILD\n"}[operation]
                     return subprocess.CompletedProcess(command, int(operation == failure), output, "error")
+                def bytes_runner(command):
+                    self.assertNotIn("abc:.SRCINFO", command)
+                    return subprocess.CompletedProcess(
+                        command, int(failure == "show"), b"pkgver=2\npkgrel=1\n", b"error"
+                    )
                 if failure:
                     with self.assertRaises(RuntimeError):
-                        find_commit_for_version(self.root, "1-1", runner=runner)
+                        find_commit_for_version(self.root, "1-1", runner=runner, bytes_runner=bytes_runner)
                 else:
-                    self.assertIsNone(find_commit_for_version(self.root, "1-1", runner=runner))
+                    self.assertIsNone(
+                        find_commit_for_version(self.root, "1-1", runner=runner, bytes_runner=bytes_runner)
+                    )
 
     def test_partial_snapshot_is_not_published_and_batch_continues(self):
         for packet in (False, True):
@@ -48,11 +54,12 @@ class ReleaseSafetyTests(TempRootTestCase):
                     write_metadata(target, update.package, "1.1", "1")
                 cache.fetcher = fetch
                 def runner(command):
-                    if "ls-tree" in command:
-                        return subprocess.CompletedProcess(command, 0, "PKGBUILD\nbad.install\n", "")
+                    return subprocess.CompletedProcess(command, 0, "PKGBUILD\nbad.install\n", "")
+                def bytes_runner(command):
                     failed = command[-1].endswith(":bad.install")
-                    return subprocess.CompletedProcess(command, int(failed), "pkgver=1.0\npkgrel=1\n", "error")
+                    return subprocess.CompletedProcess(command, int(failed), b"pkgver=1.0\npkgrel=1\n", b"error")
                 cache.runner = runner
+                cache.bytes_runner = bytes_runner
                 with patch("aur_diff_sentinel.cache.find_commit_for_version", return_value="abc"):
                     code, output = self.invoke(
                         ["updates"] + (["--review-packet"] if packet else []), cache,
@@ -132,6 +139,22 @@ class ReleaseSafetyTests(TempRootTestCase):
         write_cached_pair(cache, "example-bin", ("1.0", "1"), ("1.1", "1"))
         (cache.latest_dir("example-bin") / ".SRCINFO").write_bytes(b"\xff")
         self.assertEqual(cache.latest_version("example-bin"), "1.1-1")
+
+    def test_version_reads_preserve_lone_carriage_returns_like_git_history(self):
+        # A lone \r must not be translated into a line break: cache.latest_version
+        # and cache.baseline_version read raw bytes, exactly like the git-history
+        # path (find_commit_for_version / metadata_version over physical_lines),
+        # rather than applying universal-newline translation via read_text().
+        cache = AurCache(self.root)
+        write_cached_pair(cache, "example-bin", ("1.0", "1"), ("1.0", "1"))
+        payload = b"pkgver=1.0\rpkgver=2.0\npkgrel=1\n"
+        (cache.latest_dir("example-bin") / "PKGBUILD").write_bytes(payload)
+        self.assertEqual(cache.latest_version("example-bin"), metadata_version(payload.decode("utf-8")))
+
+        version_marker = cache.baseline_dir("example-bin") / BASELINE_VERSION_FILE
+        marker_payload = b"1.0\r-1"
+        version_marker.write_bytes(marker_payload)
+        self.assertEqual(cache.baseline_version("example-bin"), marker_payload.decode("utf-8").strip())
 
     def test_reconstruction_mutation_error_remains_global(self):
         cache = AurCache(self.root)

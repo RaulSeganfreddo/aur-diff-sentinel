@@ -9,15 +9,20 @@ from aur_diff_sentinel.command_analysis import (
 )
 from aur_diff_sentinel.models import Rule, Severity, SourceLine
 from aur_diff_sentinel.shell_analysis import (
+    SHELL_INTERPRETERS,
     command_name,
+    command_prefix_length,
+    command_substitution_spans,
     shell_commands,
     shell_pipelines,
+    shell_segments,
     tokens_from_shell_segment,
 )
 
 
 SCRIPTLET_CONTEXTS = {"scriptlet", "hook"}
 SENSITIVE_PATH_PREFIXES = ("/usr", "/etc", "/var", "/home", "/root")
+SUBSTITUTION_EXECUTORS = SHELL_INTERPRETERS | {"eval", "source", "."}
 
 HOOK_EXEC_RE = re.compile(r"^\s*Exec\s*=", re.IGNORECASE)
 
@@ -25,6 +30,7 @@ REDIRECT_TO_SENSITIVE_PATH_RE = re.compile(
     r"(>|>>)\s*['\"]?(/usr|/etc|/var|/home|/root)(/|\b)",
     re.IGNORECASE,
 )
+SYMBOLIC_CHMOD_CLAUSE_RE = re.compile(r"^[ugoa]*([+=-])([ugoxXrwst]+)$")
 
 
 def _network_in_build(line: SourceLine) -> bool:
@@ -46,21 +52,80 @@ def _is_network_command(tokens: list[str]) -> bool:
     )
 
 
+def _is_download_command(tokens: list[str]) -> bool:
+    return command_name(tokens[0]) in {"curl", "wget"}
+
+
 def _curl_pipe_shell(line: SourceLine) -> bool:
-    return _pipeline_match(line, lambda tokens: command_name(tokens[0]) in {"curl", "wget"})
+    return _pipeline_match(line, _is_download_command) or _substitution_executes(
+        line, _is_download_command
+    )
 
 
 def _decoded_pipe_shell(line: SourceLine) -> bool:
-    return _pipeline_match(line, _is_decoder)
+    return _pipeline_match(line, _is_decoder) or _substitution_executes(line, _is_decoder)
 
 
 def _pipeline_match(line: SourceLine, producer) -> bool:
     for pipeline in shell_pipelines(line.content):
         for index, tokens in enumerate(pipeline[:-1]):
             if producer(tokens) and any(
-                command_name(command[0]) in {"sh", "bash"}
+                command_name(command[0]) in SHELL_INTERPRETERS
                 for command in pipeline[index + 1 :]
             ):
+                return True
+    return False
+
+
+_SUBSTITUTION_TARGET_PREFIX_RE = re.compile(
+    r"^\s*\S+(?:\s+-[oO]\s+\S+|\s+-\S+)*\s*['\"]?$"
+)
+_RAW_PREFIX_WORD_RE = re.compile(r"\s*(?:'[^']*'|\"(?:[^\"\\]|\\.)*\"|\S+)")
+
+
+def _strip_raw_command_prefix(segment_prefix: str, *, word_count: int) -> str:
+    """Drop ``word_count`` leading raw words (quote-aware) from ``segment_prefix``.
+
+    ``segment_prefix`` is the raw, quote-preserved text of a shell segment up
+    to (but not including) a substitution's opening delimiter. It may still
+    contain a ``sudo``/``doas``/``env``/``command`` prefix even though the
+    tokens used to identify the interpreter have already had that prefix
+    stripped (see :func:`command_prefix_length`); this drops the same number
+    of words from the raw text so it lines up with the stripped tokens.
+    """
+    remainder = segment_prefix
+    for _ in range(word_count):
+        match = _RAW_PREFIX_WORD_RE.match(remainder)
+        if match is None:
+            break
+        remainder = remainder[match.end():]
+    return remainder
+
+
+def _substitution_executes(line: SourceLine, producer) -> bool:
+    """Return whether a substitution's output is actually executed/interpreted.
+
+    A substitution merely passed as an argument value (e.g. ``bash ./configure
+    --v "$(curl ...)"``) is not itself executed: only the ``-c`` payload of
+    sh/bash/dash/zsh, the first operand (script) of sh/bash/dash/zsh/source/.,
+    or any operand of eval counts. The interpreter may itself be preceded by a
+    ``sudo``/``doas``/``env``/``command`` prefix (e.g. ``sudo bash -c
+    "$(curl ...)"``), so the same prefix is dropped from the raw segment text
+    before checking that the substitution sits in the interpreter's own
+    ``-c``/script position rather than merely among its arguments.
+    """
+    for tokens, segment in shell_segments(line.content):
+        command = command_name(tokens[0])
+        if command not in SUBSTITUTION_EXECUTORS:
+            continue
+        prefix_length = command_prefix_length(tokens_from_shell_segment(segment))
+        for marker_start, _end, substitution in command_substitution_spans(segment):
+            target_prefix = _strip_raw_command_prefix(
+                segment[:marker_start], word_count=prefix_length
+            )
+            if command != "eval" and not _SUBSTITUTION_TARGET_PREFIX_RE.match(target_prefix):
+                continue
+            if any(producer(inner) for inner in shell_commands(substitution)):
                 return True
     return False
 
@@ -99,7 +164,12 @@ def _command_sets_id_bits(tokens: list[str]) -> bool:
 def _is_setid_mode(mode: str) -> bool:
     if re.fullmatch(r"[0-7]{3,5}", mode):
         return bool(int(mode, 8) & 0o6000)
-    return re.fullmatch(r"[ugoa]*[ugoa]\+s", mode) is not None
+    return any(_is_setid_clause(clause) for clause in mode.split(","))
+
+
+def _is_setid_clause(clause: str) -> bool:
+    match = SYMBOLIC_CHMOD_CLAUSE_RE.fullmatch(clause)
+    return match is not None and match.group(1) in {"+", "="} and "s" in match.group(2)
 
 
 def _scriptlet_package_manager(line: SourceLine) -> bool:
@@ -128,11 +198,11 @@ def _writes_outside_pkgdir(line: SourceLine) -> bool:
     if REDIRECT_TO_SENSITIVE_PATH_RE.search(line.content):
         return True
 
-    tokens = tokens_from_shell_segment(line.content)
-    if not tokens:
-        return False
+    return any(_command_writes_outside_pkgdir(tokens) for tokens in shell_commands(line.content))
 
-    command = tokens[0]
+
+def _command_writes_outside_pkgdir(tokens: list[str]) -> bool:
+    command = command_name(tokens[0])
     if command not in {"install", "cp", "mv", "mkdir", "touch", "chmod", "chown"}:
         return False
 
@@ -140,9 +210,7 @@ def _writes_outside_pkgdir(line: SourceLine) -> bool:
         return len(tokens) > 1 and _is_sensitive_path(tokens[-1])
 
     operands = [token for token in tokens[1:] if not token.startswith("-")]
-    if command == "chmod" and len(operands) > 1:
-        operands = operands[1:]
-    if command == "chown" and len(operands) > 1:
+    if command in {"chmod", "chown"} and len(operands) > 1:
         operands = operands[1:]
 
     return any(_is_sensitive_path(token) for token in operands)

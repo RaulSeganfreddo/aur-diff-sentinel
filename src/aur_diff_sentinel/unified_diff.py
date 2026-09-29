@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import Iterator, Literal
 
-from aur_diff_sentinel.pkgbuild_syntax import filename_from_diff_header
+from aur_diff_sentinel.pkgbuild_syntax import filename_from_diff_header, physical_lines
 
 
 ChangeType = Literal["added", "removed", "context"]
@@ -76,7 +76,7 @@ def _iter_diff_events(
     new_lines_remaining = 0
     hunk_index = 0
 
-    for diff_line_number, raw_line in enumerate(text.splitlines(), start=1):
+    for diff_line_number, raw_line in enumerate(physical_lines(text), start=1):
         in_hunk = old_line_number is not None and new_line_number is not None
         if in_hunk:
             if raw_line.startswith("\\"):

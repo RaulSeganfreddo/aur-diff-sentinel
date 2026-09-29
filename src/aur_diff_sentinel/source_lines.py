@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 
 from aur_diff_sentinel.models import SourceLine
+from aur_diff_sentinel.pkgbuild_syntax import physical_lines
+from aur_diff_sentinel.shell_analysis import strip_unquoted_comment
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 
@@ -36,7 +38,7 @@ def source_lines_from_text(
     tracker = FunctionContextTracker(filename, scriptlet_files=scriptlet_files)
     lines: list[SourceLine] = []
 
-    for index, line in enumerate(text.splitlines(), start=1):
+    for index, line in enumerate(physical_lines(text), start=1):
         function_name, execution_context = tracker.annotate(line)
         lines.append(
             SourceLine(
@@ -57,10 +59,52 @@ def source_lines_from_diff(
     filename: str | None = None,
     *,
     scriptlet_files: Collection[str] | None = None,
+    new_texts: Mapping[str, str] | None = None,
 ) -> list[SourceLine]:
+    """Parse added/context diff lines, annotating added lines with function context.
+
+    Context is tracked per hunk by default, so a function header outside the
+    diff's context window is invisible to it. When ``new_texts`` maps a diff
+    filename to its full new-version text and the full-file line at the added
+    line's position has identical content, the context comes from a tracker run
+    over that full file instead; otherwise (file missing from ``new_texts``, or
+    a stale mapping) it falls back to the per-hunk tracker. Either way each
+    added line is emitted exactly once, so backslash continuations stay
+    contiguous and joinable.
+
+    Because the two trackers can disagree (the per-hunk tracker missing a
+    function header outside its window, or a stray brace confusing the
+    full-file tracker), callers that can afford both readings should call this
+    function twice, once with and once without ``new_texts``, and union the
+    findings (deduping on rule/location) so a context-sensitive rule is not
+    silently suppressed by the tracker that got it wrong.
+    """
     lines: list[SourceLine] = []
     tracker = FunctionContextTracker(filename, scriptlet_files=scriptlet_files)
     current_hunk_index: int | None = None
+    full_file_contexts: dict[str, dict[int, SourceLine]] = {}
+
+    def full_context(diff_filename: str | None, line_number: int | None, content: str) -> tuple[str | None, str | None] | None:
+        if new_texts is None or diff_filename is None or line_number is None:
+            return None
+        cached = full_file_contexts.get(diff_filename)
+        if cached is None:
+            new_text = new_texts.get(diff_filename)
+            cached = (
+                {
+                    source_line.line_number: source_line
+                    for source_line in source_lines_from_text(
+                        new_text, filename=diff_filename, scriptlet_files=scriptlet_files
+                    )
+                }
+                if new_text is not None
+                else {}
+            )
+            full_file_contexts[diff_filename] = cached
+        full_line = cached.get(line_number)
+        if full_line is None or full_line.content != content:
+            return None
+        return full_line.function_name, full_line.execution_context
 
     for line in iter_diff_lines(text, fallback_filename=filename):
         if line.filename != tracker.filename or line.hunk_index != current_hunk_index:
@@ -68,6 +112,9 @@ def source_lines_from_diff(
             current_hunk_index = line.hunk_index
         if line.change_type == "added":
             function_name, execution_context = tracker.annotate(line.content)
+            full_scoped_context = full_context(line.filename, line.new_line_number, line.content)
+            if full_scoped_context is not None:
+                function_name, execution_context = full_scoped_context
             lines.append(
                 SourceLine(
                     line_number=line.line_number,
@@ -142,4 +189,33 @@ class FunctionContextTracker:
 
 
 def _brace_delta(content: str) -> int:
-    return content.count("{") - content.count("}")
+    """Count unquoted, unescaped, uncommented ``{``/``}`` net nesting change.
+
+    Braces inside single or double quotes, escaped braces, and braces inside
+    a trailing comment do not affect real shell block nesting and must not be
+    counted, or a function context tracker can lose track of an enclosing
+    function body (e.g. a string literal containing ``"{"``).
+    """
+    code = strip_unquoted_comment(content)
+    delta = 0
+    quote: str | None = None
+    escape = False
+    for char in code:
+        if escape:
+            escape = False
+            continue
+        if char == "\\":
+            escape = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            continue
+        if char == "{":
+            delta += 1
+        elif char == "}":
+            delta -= 1
+    return delta

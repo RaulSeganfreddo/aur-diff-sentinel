@@ -128,10 +128,34 @@ class ArrayCollector:
         return _parsed_array(block)
 
 
+def physical_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Split ``text`` into physical lines the way a shell would: only on ``"\\n"``.
+
+    Unlike ``str.splitlines()``, this does not treat ``\\r``, ``\\x0b``, ``\\x0c``,
+    ``\\x1c``-``\\x1e``, ``\\x85``, ``\\u2028``, or ``\\u2029`` as line breaks, so a
+    package line such as ``curl url \\x0c| bash`` stays on a single logical line,
+    matching how bash itself would execute it. A lone ``\\r`` remains part of the
+    line content (both ``shlex`` and the ``\\s`` regex class already treat it as
+    ordinary whitespace).
+    """
+    if not text:
+        return []
+    pieces = text.split("\n")
+    trailing_newline = pieces[-1] == ""
+    if trailing_newline:
+        pieces.pop()
+    if not keepends:
+        return pieces
+    lines = [piece + "\n" for piece in pieces]
+    if not trailing_newline and lines:
+        lines[-1] = lines[-1][:-1]
+    return lines
+
+
 def collect_arrays_from_text(text: str, *, filename: str | None = None) -> list[ParsedArray]:
     collector = ArrayCollector()
     arrays: list[ParsedArray] = []
-    for line_number, content in enumerate(text.splitlines(), start=1):
+    for line_number, content in enumerate(physical_lines(text), start=1):
         array = collector.feed(
             content,
             line_number=line_number,
@@ -201,6 +225,40 @@ def filename_from_diff_header(line: str) -> str | None:
 
 def is_pkgbuild(filename: str | None) -> bool:
     return filename == "PKGBUILD" or bool(filename and filename.endswith("/PKGBUILD"))
+
+
+def is_srcinfo(filename: str | None) -> bool:
+    return filename == ".SRCINFO" or bool(filename and filename.endswith("/.SRCINFO"))
+
+
+def srcinfo_key_value(
+    content: str,
+    filename: str | None,
+    line_number: int = 0,
+    *,
+    sign: str = "",
+    pattern: re.Pattern[str],
+) -> ArrayValue | None:
+    """Extract a ``key = value`` pair from a ``.SRCINFO`` line matching ``pattern``.
+
+    ``pattern`` must capture the key in group 1 and the (whitespace-delimited)
+    value in group 2. Returns ``None`` for non-``.SRCINFO`` files or lines that
+    do not match.
+    """
+    if not is_srcinfo(filename):
+        return None
+    match = pattern.match(content)
+    if not match:
+        return None
+    return ArrayValue(
+        name=match.group(1),
+        value=match.group(2),
+        index=0,
+        line_number=line_number,
+        line_content=content,
+        filename=filename,
+        sign=sign,
+    )
 
 
 def is_source_name(name: str) -> bool:

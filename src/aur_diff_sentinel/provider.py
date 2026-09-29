@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+BytesCommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[bytes]]
 COMMAND_TIMEOUT_SECONDS = 60
 PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9@._+-]+$")
 
@@ -39,6 +40,25 @@ def default_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
         )
     except UnicodeDecodeError as exc:
         raise RuntimeError(f"cannot decode output from {command[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{command[0]} timed out after {COMMAND_TIMEOUT_SECONDS} seconds") from exc
+    except OSError as exc:
+        raise RuntimeError(f"cannot run {command[0]}: {exc}") from exc
+
+
+def default_bytes_runner(command: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+    """Run an argument vector without a shell, with a fixed timeout, and no text decoding.
+
+    Used where output may be binary (e.g. ``git show`` on an arbitrary AUR
+    repository file) so it cannot fail with a decode error.
+    """
+    try:
+        return subprocess.run(
+            list(command),
+            check=False,
+            capture_output=True,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{command[0]} timed out after {COMMAND_TIMEOUT_SECONDS} seconds") from exc
     except OSError as exc:

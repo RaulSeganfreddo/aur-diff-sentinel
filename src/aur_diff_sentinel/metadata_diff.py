@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from aur_diff_sentinel.cache import has_unsafe_path_characters
 from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.unified_diff import iter_diff_files, iter_diff_lines
 
@@ -37,6 +38,14 @@ METADATA_FINDINGS = {
 
 
 def analyze_metadata_tree_changes(old_dir: Path, new_dir: Path) -> list[Finding]:
+    """Return findings for whole-file additions that the text diff cannot express.
+
+    Only added ELF files are reported. Every changed or added file that cannot
+    be read as UTF-8 is already a blocking analysis error raised by
+    ``unified_diff_dirs`` (or by the no-baseline bootstrap scan), so an added
+    ELF file produces both this finding and that error; analysis stays
+    incomplete until a human reviews it.
+    """
     findings: list[Finding] = []
     if not new_dir.exists():
         return findings
@@ -45,14 +54,20 @@ def analyze_metadata_tree_changes(old_dir: Path, new_dir: Path) -> list[Finding]
         if not path.is_file() or path.is_symlink():
             continue
         relative = path.relative_to(new_dir)
-        if ".git" in relative.parts or (old_dir / relative).exists():
+        if ".git" in relative.parts or has_unsafe_path_characters(relative):
+            # A name with control/format characters is already a blocking
+            # analysis error elsewhere; its finding must never carry the raw
+            # name, which could forge report lines.
             continue
+        if (old_dir / relative).exists():
+            continue
+
         try:
             with path.open("rb") as file:
                 if file.read(len(ELF_MAGIC)) != ELF_MAGIC:
                     continue
         except OSError:
-            continue
+            continue  # I/O errors are surfaced by the metadata text diff
         findings.append(
             metadata_file_finding(
                 "aur-metadata-elf-added",
@@ -60,6 +75,7 @@ def analyze_metadata_tree_changes(old_dir: Path, new_dir: Path) -> list[Finding]
                 line_content="<ELF binary>",
             )
         )
+
     return findings
 
 

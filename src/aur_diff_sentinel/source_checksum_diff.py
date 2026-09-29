@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 from urllib.parse import urlparse
 
+from aur_diff_sentinel.correlation import review_units
 from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.pkgbuild_analysis import checksum_skip_hint
@@ -15,10 +17,17 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayValue,
     array_suffix,
     is_checksum_name,
+    is_pkgbuild,
     is_source_name,
     is_vcs_source,
     source_without_alias,
+    srcinfo_key_value,
 )
+from aur_diff_sentinel.unified_diff import iter_diff_lines
+
+
+SRCINFO_SOURCE_RE = re.compile(r"^\s*(source(?:_[a-z0-9_]+)?)\s*=\s*(\S+)")
+SRCINFO_URL_RULE_IDS = frozenset({"source-domain-changed", "https-to-http-downgrade"})
 
 
 CHECKSUM_STRENGTH = {
@@ -118,6 +127,59 @@ def _append_url_change_findings(
                 new_value=new_url.value,
             )
         )
+
+
+def find_srcinfo_source_changes(text: str) -> list[Finding]:
+    removed: list[ArrayValue] = []
+    added: list[ArrayValue] = []
+
+    for line in iter_diff_lines(text):
+        if line.change_type not in {"removed", "added"}:
+            continue
+        value = srcinfo_key_value(
+            line.content,
+            line.filename,
+            line.line_number,
+            sign="-" if line.change_type == "removed" else "+",
+            pattern=SRCINFO_SOURCE_RE,
+        )
+        if value is None:
+            continue
+        (removed if line.change_type == "removed" else added).append(value)
+
+    return [
+        finding
+        for finding in compare_source_urls(removed, added)
+        if finding.rule_id != "source-url-added"
+    ]
+
+
+def dedupe_srcinfo_source_findings(
+    existing: list[Finding],
+    srcinfo_findings: list[Finding],
+) -> list[Finding]:
+    units = review_units(
+        finding.filename for finding in [*existing, *srcinfo_findings]
+    )
+    pkgbuild_url_changes = {
+        (units[finding.filename], finding.rule_id, _domain_scheme_key(finding))
+        for finding in existing
+        if finding.rule_id in SRCINFO_URL_RULE_IDS and is_pkgbuild(finding.filename)
+    }
+    return [
+        finding
+        for finding in srcinfo_findings
+        if (units[finding.filename], finding.rule_id, _domain_scheme_key(finding)) not in pkgbuild_url_changes
+    ]
+
+
+def _domain_scheme_key(finding: Finding) -> tuple[str, str]:
+    old_parsed = urlparse(source_without_alias(finding.old_value or ""))
+    new_parsed = urlparse(source_without_alias(finding.new_value or ""))
+    return (
+        f"{old_parsed.scheme.lower()}://{old_parsed.netloc.lower()}",
+        f"{new_parsed.scheme.lower()}://{new_parsed.netloc.lower()}",
+    )
 
 
 def find_removed_checksum_arrays(arrays: DiffArrays) -> list[Finding]:

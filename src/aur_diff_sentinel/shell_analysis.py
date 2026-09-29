@@ -7,6 +7,7 @@ import shlex
 
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 EXEC_VALUE_RE = re.compile(r"^\s*Exec\s*=\s*(.*)$", re.IGNORECASE)
+SHELL_INTERPRETERS = {"sh", "bash", "dash", "zsh"}
 
 
 def shell_commands(content: str, *, depth: int = 0) -> list[list[str]]:
@@ -25,7 +26,25 @@ def shell_commands(content: str, *, depth: int = 0) -> list[list[str]]:
             commands.extend(shell_commands(shell_payload, depth=depth + 1))
             continue
         commands.append(tokens)
+    for substitution in command_substitutions(content):
+        commands.extend(shell_commands(substitution, depth=depth + 1))
     return commands
+
+
+def shell_segments(content: str) -> list[tuple[list[str], str]]:
+    """Split ``content`` into top-level shell segments (``;``, ``&&``, ``||``, ``|``).
+
+    Each segment's prefix-stripped tokens are paired with its raw source text, so a
+    caller can correlate a segment's leading command with substitutions embedded in
+    that same segment.
+    """
+    content = strip_unquoted_comment(_exec_value(content))
+    segments: list[tuple[list[str], str]] = []
+    for segment, _operator in _split_shell_parts(content):
+        tokens = _strip_command_prefix(tokens_from_shell_segment(segment))
+        if tokens:
+            segments.append((tokens, segment))
+    return segments
 
 
 def shell_pipelines(content: str, *, depth: int = 0) -> list[list[list[str]]]:
@@ -48,24 +67,39 @@ def shell_pipelines(content: str, *, depth: int = 0) -> list[list[list[str]]]:
     return pipelines
 
 
+# A '#' starts a comment only at the start of a word. ')' is deliberately not
+# listed: in bash it commonly closes a command or process substitution without
+# ending the word (``v=$(true)#`` keeps the '#' literal), so treating it as a
+# boundary would truncate real code and hide findings. Not stripping a real
+# comment is the safe direction; stripping code is not.
+_COMMENT_WORD_BOUNDARY_CHARS = {";", "&", "|", "("}
+
+
 def strip_unquoted_comment(content: str) -> str:
     quote: str | None = None
     escape = False
+    at_word_boundary = True
     for index, char in enumerate(content):
         if escape:
             escape = False
+            at_word_boundary = False
             continue
         if char == "\\":
             escape = True
+            at_word_boundary = False
             continue
         if quote is not None:
             if char == quote:
                 quote = None
+            at_word_boundary = False
             continue
         if char in {"'", '"'}:
             quote = char
-        elif char == "#" and (index == 0 or content[index - 1].isspace()):
+            at_word_boundary = False
+            continue
+        if char == "#" and at_word_boundary:
             return content[:index].rstrip()
+        at_word_boundary = char.isspace() or char in _COMMENT_WORD_BOUNDARY_CHARS
     return content
 
 
@@ -154,6 +188,17 @@ def _append_part(
         parts.append((segment, operator))
 
 
+def command_prefix_length(tokens: list[str]) -> int:
+    """Return how many leading ``tokens`` make up a shell/privilege prefix.
+
+    Mirrors :func:`_strip_command_prefix`'s notion of a prefix (variable
+    assignments, ``env``, ``command``, ``sudo``/``doas`` and their options),
+    letting a caller locate where that prefix ends in the raw source text
+    ``tokens`` was derived from.
+    """
+    return len(tokens) - len(_strip_command_prefix(tokens))
+
+
 def _strip_command_prefix(tokens: list[str]) -> list[str]:
     index = 0
     while index < len(tokens) and ASSIGNMENT_RE.match(tokens[index]):
@@ -165,6 +210,9 @@ def _strip_command_prefix(tokens: list[str]) -> list[str]:
             continue
         if command == "command":
             index = _strip_command_builtin_prefix(tokens, index + 1)
+            continue
+        if command in {"sudo", "doas"}:
+            index = _strip_privilege_prefix(tokens, index + 1, command=command)
             continue
         break
     return tokens[index:]
@@ -204,8 +252,28 @@ def _strip_command_builtin_prefix(tokens: list[str], index: int) -> int:
     return index
 
 
+_SUDO_VALUE_OPTIONS = {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}
+_DOAS_VALUE_OPTIONS = {"-u"}
+
+
+def _strip_privilege_prefix(tokens: list[str], index: int, *, command: str) -> int:
+    value_options = _SUDO_VALUE_OPTIONS if command == "sudo" else _DOAS_VALUE_OPTIONS
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            return index + 1
+        if token in value_options:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+    return index
+
+
 def _shell_c_payload(tokens: list[str]) -> str | None:
-    if command_name(tokens[0]) not in {"sh", "bash"}:
+    if command_name(tokens[0]) not in SHELL_INTERPRETERS:
         return None
     index = 1
     while index < len(tokens):
@@ -213,4 +281,156 @@ def _shell_c_payload(tokens: list[str]) -> str | None:
         if token == "-c" or (token.startswith("-") and "c" in token[1:]):
             return tokens[index + 1] if index + 1 < len(tokens) else None
         index += 1
+    return None
+
+
+def command_substitutions(content: str) -> list[str]:
+    """Extract the inner command text of ``$(...)``, ```` `...` ````, ``<(...)``, and ``>(...)``.
+
+    Arithmetic expansion (``$((...))``) is excluded, and text inside single quotes is
+    not scanned, since single quotes suppress shell expansion.
+    """
+    return [inner for _marker_start, _end, inner in command_substitution_spans(content)]
+
+
+def command_substitution_spans(content: str) -> list[tuple[int, int, str]]:
+    """Like ``command_substitutions``, but also return each match's raw text span.
+
+    Each item is ``(marker_start, end, inner)``: ``marker_start`` is the index of
+    the substitution's opening delimiter (``$``, `` ` ``, ``<``, or ``>``) in
+    ``content``, and ``end`` is the index just past its closing delimiter. This
+    lets a caller inspect the raw, quote-preserved text immediately before a
+    substitution (e.g. to tell whether it is an executed operand rather than an
+    arbitrary argument value).
+    """
+    spans: list[tuple[int, int, str]] = []
+    index = 0
+    length = len(content)
+    quote: str | None = None
+    escape = False
+
+    while index < length:
+        char = content[index]
+        if escape:
+            escape = False
+            index += 1
+            continue
+        if char == "\\":
+            escape = True
+            index += 1
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"' and char == '"':
+            quote = None
+            index += 1
+            continue
+        if quote is None and char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if content.startswith("$((", index):
+            end = _matching_paren_end(content, index + 3, depth=2)
+            if end is None:
+                break
+            index = end + 1
+            continue
+        if content.startswith("$(", index) or content.startswith("<(", index) or content.startswith(">(", index):
+            marker_start = index
+            inner_start = index + 2
+            end = _matching_paren_end(content, inner_start, depth=1)
+            if end is None:
+                break
+            spans.append((marker_start, end + 1, content[inner_start:end]))
+            index = end + 1
+            continue
+        if char == "`":
+            marker_start = index
+            end = _matching_backtick_end(content, index + 1)
+            if end is None:
+                break
+            spans.append((marker_start, end + 1, content[index + 1 : end]))
+            index = end + 1
+            continue
+        index += 1
+
+    return spans
+
+
+def _matching_paren_end(content: str, start: int, *, depth: int) -> int | None:
+    index = start
+    quote: str | None = None
+    escape = False
+    length = len(content)
+
+    while index < length:
+        char = content[index]
+        if escape:
+            escape = False
+            index += 1
+            continue
+        if char == "\\":
+            escape = True
+            index += 1
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"' and char == '"':
+            quote = None
+            index += 1
+            continue
+        if quote is None and char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+
+    return None
+
+
+def _matching_backtick_end(content: str, start: int) -> int | None:
+    index = start
+    quote: str | None = None
+    escape = False
+    length = len(content)
+
+    while index < length:
+        char = content[index]
+        if escape:
+            escape = False
+            index += 1
+            continue
+        if char == "\\":
+            escape = True
+            index += 1
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"' and char == '"':
+            quote = None
+            index += 1
+            continue
+        if quote is None and char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "`":
+            return index
+        index += 1
+
     return None

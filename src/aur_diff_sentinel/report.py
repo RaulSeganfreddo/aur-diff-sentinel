@@ -1,16 +1,59 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 
 from aur_diff_sentinel.explanations import EXPLANATIONS, reason_phrase
 from aur_diff_sentinel.models import Finding, Severity
+from aur_diff_sentinel.pkgbuild_syntax import physical_lines
 from aur_diff_sentinel.provider import validate_package_name
 from aur_diff_sentinel.update_review import PackageReview, UpdateReviewResult
 
 
 REASON_LIMIT = 3
 _MARKDOWN_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()<>#!|~])")
+_TERMINAL_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_TERMINAL_SAFE_KEEP = frozenset({"\n", "\t"})
+
+
+def terminal_safe(text: str) -> str:
+    """Neutralize control/format characters that could manipulate a terminal.
+
+    Package-controlled text (PKGBUILD lines, versions, notes, error messages) is
+    never safe to print raw: ANSI escapes (``\\x1b...``) can rewrite prior output
+    and bidirectional overrides (e.g. U+202E) can visually reorder text. ``\\n``
+    and ``\\t`` are preserved for readable multi-line/aligned output; every other
+    character in Unicode categories Cc, Cf, Zl, or Zp (this includes ``\\r``) is
+    replaced with a visible escape sequence instead of being emitted raw.
+    """
+    result: list[str] = []
+    for char in text:
+        if char in _TERMINAL_SAFE_KEEP:
+            result.append(char)
+            continue
+        if unicodedata.category(char) in _TERMINAL_UNSAFE_CATEGORIES:
+            codepoint = ord(char)
+            if codepoint < 0x100:
+                result.append(f"\\x{codepoint:02x}")
+            elif codepoint <= 0xFFFF:
+                result.append(f"\\u{codepoint:04x}")
+            else:
+                result.append(f"\\U{codepoint:08x}")
+        else:
+            result.append(char)
+    return "".join(result)
+
+
+def _single_line(value: str) -> str:
+    """Keep one report value on one line.
+
+    ``terminal_safe`` preserves ``\\n`` and ``\\t`` because it runs on whole
+    reports, so a value that can carry external text (for example a Git error
+    quoting a package-controlled file name) must be flattened before it is
+    joined, or it could forge report lines.
+    """
+    return value.replace("\n", "\\n").replace("\t", "\\t")
 
 
 def format_findings(findings: list[Finding], *, verbose: bool = False, explain: bool = False) -> str:
@@ -80,16 +123,19 @@ def format_update_review(result: UpdateReviewResult, *, verbose: bool = False, e
     ]
     for review in visible_reviews:
         lines.append(
-            f"{review.update.package}: {review.update.old_version} -> {review.update.new_version}"
+            f"{review.update.package}: {_single_line(review.update.old_version)} -> "
+            f"{_single_line(review.update.new_version)}"
         )
         for note in review.notes:
-            lines.append(f"  note: {note}")
+            lines.append(f"  note: {_single_line(note)}")
         for error in review.analysis_errors:
-            lines.append(f"  warning: {error}")
+            lines.append(f"  warning: {_single_line(error)}")
 
         if review.findings:
             finding_report = format_findings(review.findings, verbose=verbose, explain=explain)
-            lines.append("\n".join(f"  {line}" if line else "" for line in finding_report.splitlines()))
+            lines.append(
+                "\n".join(f"  {line}" if line else "" for line in physical_lines(finding_report))
+            )
         elif review.analysis_errors:
             lines.append("  Analysis incomplete.")
         else:
@@ -263,7 +309,7 @@ def _append_untrusted_evidence(lines: list[str], label: str, value: str) -> None
             "",
         ]
     )
-    evidence_lines = value.splitlines()
+    evidence_lines = physical_lines(value)
     if not evidence_lines:
         lines.append("    (empty)")
     else:
@@ -284,7 +330,7 @@ def _packet_checklist(findings: list[Finding]) -> list[str]:
 
 
 def _escape_markdown(value: str) -> str:
-    normalized = " ".join(value.splitlines())
+    normalized = " ".join(physical_lines(value))
     return _MARKDOWN_ESCAPE_RE.sub(r"\\\1", normalized)
 
 
