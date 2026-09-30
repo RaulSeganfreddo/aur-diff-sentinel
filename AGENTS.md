@@ -4,15 +4,6 @@
 
 `aur-diff-sentinel` is a Python 3.14+ CLI for reviewing AUR PKGBUILDs, metadata diffs, and pending updates. It is a conservative triage tool, not a malware detector: findings identify material for manual review and never prove that a package is safe or malicious.
 
-## Repository map
-
-- Runtime code: `src/aur_diff_sentinel/`
-- CLI and output: `cli.py`, `report.py`
-- Detection pipeline: `scanner.py`, `rules.py`, `*_analysis.py`, `*_diff.py`
-- AUR/cache workflows: `provider.py`, `cache.py`, `update_review.py`, `baseline_*.py`
-- Tests: `tests/`; synthetic fixtures: `tests/samples/`
-- User-facing commands and behavior: `README.md`
-
 ## Commands
 
 Run from the repository root:
