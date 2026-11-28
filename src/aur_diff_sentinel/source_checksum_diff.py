@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from urllib.parse import urlparse
 
 from aur_diff_sentinel.correlation import review_units
@@ -50,22 +51,19 @@ def compare_source_urls(
     new_groups = _source_url_groups(added)
 
     for key, new_urls in new_groups.items():
-        old_urls = list(old_groups.get(key, ()))
+        old_list = old_groups.get(key, [])
+        old_by_canonical: dict[str, deque[int]] = {}
+        for index, old_url in enumerate(old_list):
+            old_by_canonical.setdefault(source_without_alias(old_url.value), deque()).append(index)
+        matched_old: set[int] = set()
         unmatched_new: list[ArrayValue] = []
         for new_url in new_urls:
-            canonical = source_without_alias(new_url.value)
-            match = next(
-                (
-                    index
-                    for index, old_url in enumerate(old_urls)
-                    if source_without_alias(old_url.value) == canonical
-                ),
-                None,
-            )
-            if match is None:
-                unmatched_new.append(new_url)
+            candidates = old_by_canonical.get(source_without_alias(new_url.value))
+            if candidates:
+                matched_old.add(candidates.popleft())
             else:
-                old_urls.pop(match)
+                unmatched_new.append(new_url)
+        old_urls = [url for index, url in enumerate(old_list) if index not in matched_old]
 
         paired_count = min(len(old_urls), len(unmatched_new))
         for old_url, new_url in zip(old_urls[:paired_count], unmatched_new[:paired_count]):

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from aur_diff_sentinel.array_context_diff import array_context_diff
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
     AurCache,
@@ -312,16 +314,19 @@ def _review_metadata_changes(
 ) -> tuple[list[Finding], list[str]]:
     diff_text, errors = cache.diff_baseline_to_latest(package, latest_dir)
     scriptlet_files = install_script_references(latest_dir)
-    findings = (
-        scan_diff_text(
+    findings: list[Finding] = []
+    if diff_text:
+        new_texts = _new_texts_from_latest_dir(diff_text, latest_dir)
+        old_texts = _old_texts_from_baseline_dir(diff_text, cache.baseline_dir(package))
+        array_diff_text, array_errors = array_context_diff(diff_text, old_texts, new_texts)
+        errors = [*errors, *array_errors]
+        findings = scan_diff_text(
             diff_text,
             scriptlet_files=scriptlet_files,
             is_aur_package=aur_package_checker,
-            new_texts=_new_texts_from_latest_dir(diff_text, latest_dir),
+            new_texts=new_texts,
+            array_diff_text=array_diff_text,
         )
-        if diff_text
-        else []
-    )
     findings.extend(analyze_metadata_tree_changes(cache.baseline_dir(package), latest_dir))
     return _dedupe_findings(findings), list(dict.fromkeys(errors))
 
@@ -342,22 +347,38 @@ def _new_texts_from_latest_dir(diff_text: str, latest_dir: Path) -> dict[str, st
     size, since a special file (e.g. a ``/dev/zero``-like target) can report a
     size of 0 while still yielding unbounded content.
     """
-    new_texts: dict[str, str] = {}
-    resolved_root = latest_dir.resolve()
-    for file in iter_diff_files(diff_text):
-        relative_path = file.new_filename
+    return _diff_file_texts(
+        (file.new_filename for file in iter_diff_files(diff_text)), latest_dir
+    )
+
+
+def _old_texts_from_baseline_dir(diff_text: str, baseline_dir: Path) -> dict[str, str]:
+    """Map each diff file present in ``baseline_dir`` to its full old-version text.
+
+    Applies the same path, symlink and size safeguards as
+    ``_new_texts_from_latest_dir``.
+    """
+    return _diff_file_texts(
+        (file.old_filename for file in iter_diff_files(diff_text)), baseline_dir
+    )
+
+
+def _diff_file_texts(filenames: Iterable[str | None], directory: Path) -> dict[str, str]:
+    texts: dict[str, str] = {}
+    resolved_root = directory.resolve()
+    for relative_path in filenames:
         if not relative_path:
             continue
         path = Path(relative_path)
         if path.is_absolute() or ".." in path.parts:
             continue
-        candidate = latest_dir / path
-        if not _is_safe_candidate_file(candidate, latest_dir, resolved_root):
+        candidate = directory / path
+        if not _is_safe_candidate_file(candidate, directory, resolved_root):
             continue
         text = _read_bounded_text(candidate)
         if text is not None:
-            new_texts[relative_path] = text
-    return new_texts
+            texts[relative_path] = text
+    return texts
 
 
 def _is_safe_candidate_file(candidate: Path, latest_dir: Path, resolved_root: Path) -> bool:

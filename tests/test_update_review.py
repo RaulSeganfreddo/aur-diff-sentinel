@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
+from aur_diff_sentinel.array_context_diff import array_context_diff
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
     AurCache,
@@ -12,6 +15,7 @@ from aur_diff_sentinel.cache import (
     metadata_version,
     unified_diff_dirs,
 )
+from aur_diff_sentinel.models import Severity
 from aur_diff_sentinel.provider import AurUpdate
 from aur_diff_sentinel.report import format_update_review
 from aur_diff_sentinel.scanner import scan_diff_text
@@ -1178,3 +1182,762 @@ class UpdateWorkflowTests(TempRootTestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("unsafe for reporting", errors[0])
         self.assertNotIn("\n", errors[0])
+
+
+class LongArrayUpdateReviewTests(TempRootTestCase):
+    """Arrays whose opener lies outside the 3-line hunk context in ``updates``."""
+
+    SOURCES = tuple(f"'https://host{n}.example.com/file{n}.tar.gz'" for n in range(1, 9))
+    SUMS = tuple(f"'{n:064x}'" for n in range(1, 9))
+    DEPENDS = tuple(f"'dep{n}'" for n in range(1, 9))
+    OPTDEPENDS = tuple(f"'opt{n}: extra {n}'" for n in range(1, 9))
+    SRCINFO = "pkgbase = example-bin\n\tpkgver = 1.0\n"
+    DECOY_TAIL = (
+        "",
+        "unused() {",
+        "    source=('https://evil.example.net/x.tar.gz')",
+        "    sha256sums=('SKIP')",
+        "}",
+    )
+
+    def pkgbuild(
+        self,
+        pkgver: str,
+        *,
+        sources: tuple[str, ...] = SOURCES,
+        sums: tuple[str, ...] = SUMS,
+        depends: tuple[str, ...] = DEPENDS,
+        optdepends: tuple[str, ...] = OPTDEPENDS,
+        head: tuple[str, ...] = (),
+        tail: tuple[str, ...] = (),
+        order: tuple[str, ...] = ("depends", "optdepends", "source", "sha256sums"),
+    ) -> str:
+        def array(name: str, values: tuple[str, ...]) -> list[str]:
+            return [f"{name}=(", *(f"    {value}" for value in values), ")"]
+
+        arrays = {
+            "depends": depends,
+            "optdepends": optdepends,
+            "source": sources,
+            "sha256sums": sums,
+        }
+        return "\n".join(
+            [
+                *head,
+                "pkgname=example-bin",
+                f"pkgver={pkgver}",
+                "pkgrel=1",
+                *(line for name in order for line in array(name, arrays[name])),
+                *tail,
+                "",
+            ]
+        )
+
+    def make_cache(self, old: str, new: str, *, srcinfo: str | None = None, new_srcinfo: str | None = None) -> AurCache:
+        def write(directory: Path, pkgbuild: str, info: str | None) -> None:
+            directory.mkdir(parents=True)
+            (directory / "PKGBUILD").write_text(pkgbuild, encoding="utf-8")
+            if info is not None:
+                (directory / ".SRCINFO").write_text(info, encoding="utf-8")
+
+        def fetcher(_update: AurUpdate, target: Path) -> None:
+            write(target, new, new_srcinfo if new_srcinfo is not None else srcinfo)
+
+        cache = AurCache(Path(tempfile.mkdtemp(dir=self.root)), fetcher=fetcher)
+        write(cache.baseline_dir("example-bin"), old, srcinfo)
+        (cache.baseline_dir("example-bin") / ".aur-sentinel-baseline-version").write_text(
+            "1.0-1", encoding="utf-8"
+        )
+        return cache
+
+    def review(self, old: str, new: str, **kwargs: str | None):
+        cache = self.make_cache(old, new, **kwargs)
+        result = review_updates(
+            [AurUpdate("example-bin", "1.0-1", "1.1-1")],
+            cache,
+            aur_package_checker=lambda package: False,
+        )
+        self.assertFalse(result.analysis_incomplete)
+        return result
+
+    def array_findings(self, result, rule_id: str) -> list:
+        return [finding for finding in result.findings if finding.rule_id == rule_id]
+
+    @staticmethod
+    def replaced(values: tuple[str, ...], index: int, value: str) -> tuple[str, ...]:
+        return (*values[:index], value, *values[index + 1:])
+
+    @staticmethod
+    def inserted(values: tuple[str, ...], index: int, value: str) -> tuple[str, ...]:
+        return (*values[:index], value, *values[index:])
+
+    def test_mid_array_source_insert_compares_every_url_of_the_changed_array(self) -> None:
+        # Unchanged URLs are reported too: whether an override elsewhere made
+        # them ineffective in the baseline cannot be ruled out from the text.
+        sources = self.inserted(self.SOURCES, 4, "'http://new.example.org/payload.tar.gz'")
+        result = self.review(
+            self.pkgbuild("1.0"),
+            self.pkgbuild("1.1", sources=sources, sums=self.inserted(self.SUMS, 4, f"'{99:064x}'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        urls = self.array_findings(result, "source-url-added")
+        self.assertEqual([finding.new_value for finding in urls], [url.strip("'") for url in sources])
+        self.assertEqual({finding.filename for finding in urls}, {"PKGBUILD"})
+        self.assertEqual(self.array_findings(result, "checksum-count-mismatch"), [])
+        self.assertEqual(self.array_findings(result, "checksum-skip-added"), [])
+
+    def test_mid_array_dependency_insert_reports_dependency_added_with_real_line(self) -> None:
+        result = self.review(
+            self.pkgbuild("1.0"),
+            self.pkgbuild("1.1", optdepends=self.inserted(self.OPTDEPENDS, 4, "'bubblewrap: sandbox'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        added = self.array_findings(result, "dependency-added")
+        self.assertEqual([(f.new_value, f.filename, f.line_number) for f in added], [("bubblewrap", "PKGBUILD", 19)])
+
+    def test_mid_array_skip_replacing_a_hash_is_reported(self) -> None:
+        result = self.review(
+            self.pkgbuild("1.0"),
+            self.pkgbuild("1.1", sums=self.replaced(self.SUMS, 5, "'SKIP'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual([(f.filename, f.line_number, f.old_value) for f in skips], [("PKGBUILD", 40, f"{6:064x}")])
+
+    def test_mid_array_domain_change_and_https_downgrade_are_high(self) -> None:
+        cases = {
+            "source-domain-changed": ("'https://elsewhere.example.net/file5.tar.gz'", "host5.example.com"),
+            "https-to-http-downgrade": ("'http://host5.example.com/file5.tar.gz'", "host5.example.com"),
+        }
+        for rule_id, (url, _old_host) in cases.items():
+            with self.subTest(rule_id=rule_id):
+                result = self.review(
+                    self.pkgbuild("1.0"),
+                    self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 4, url)),
+                    srcinfo=self.SRCINFO,
+                )
+                found = self.array_findings(result, rule_id)
+                self.assertEqual([(f.filename, f.severity.name) for f in found], [("PKGBUILD", "HIGH")])
+                self.assertEqual(found[0].new_value, url.strip("'"))
+
+    def test_mid_array_removals_report_count_mismatch(self) -> None:
+        # Only arrays with a changed line are widened, so both halves of the
+        # source/checksum pair change here.
+        new_url = "'https://host2.example.com/file2-new.tar.gz'"
+        new_sum = f"'{99:064x}'"
+        cases = {
+            "checksum removed": (
+                dict(order=("depends", "optdepends", "sha256sums", "source")),
+                dict(
+                    sums=(*self.SUMS[:6], *self.SUMS[7:]),
+                    sources=self.replaced(self.SOURCES, 1, new_url),
+                ),
+                ("PKGBUILD", "8", "7"),
+            ),
+            "source removed": (
+                dict(),
+                dict(
+                    sources=(*self.SOURCES[:6], *self.SOURCES[7:]),
+                    sums=self.replaced(self.SUMS, 1, new_sum),
+                ),
+                ("PKGBUILD", "7", "8"),
+            ),
+        }
+        for name, (layout, change, expected) in cases.items():
+            with self.subTest(name=name):
+                result = self.review(
+                    self.pkgbuild("1.0", **layout),
+                    self.pkgbuild("1.0", **layout, **change),
+                    srcinfo=self.SRCINFO,
+                )
+                mismatches = self.array_findings(result, "checksum-count-mismatch")
+                self.assertEqual([(f.filename, f.old_value, f.new_value) for f in mismatches], [expected])
+
+    def test_decoy_source_assignments_outside_the_changed_arrays_do_not_hide_domain_change(self) -> None:
+        evil = "'https://evil.example.net/x.tar.gz'"
+        cases = {
+            "unused function": dict(tail=self.DECOY_TAIL),
+            "overwritten earlier assignment": dict(head=(f"source=({evil})", "# overwritten below", "", "", "")),
+        }
+        for name, extra in cases.items():
+            with self.subTest(name=name):
+                result = self.review(
+                    self.pkgbuild("1.0", **extra),
+                    self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 4, evil), **extra),
+                    srcinfo=self.SRCINFO,
+                )
+                found = self.array_findings(result, "source-domain-changed")
+                self.assertEqual([(f.filename, f.severity.name) for f in found], [("PKGBUILD", "HIGH")])
+
+    def test_decoy_skip_outside_the_changed_arrays_does_not_hide_checksum_skip(self) -> None:
+        result = self.review(
+            self.pkgbuild("1.0", tail=self.DECOY_TAIL),
+            self.pkgbuild("1.1", sums=self.replaced(self.SUMS, 5, "'SKIP'"), tail=self.DECOY_TAIL),
+            srcinfo=self.SRCINFO,
+        )
+
+        self.assertEqual(len(self.array_findings(result, "checksum-skip-added")), 1)
+
+    def test_dependency_added_ignores_a_distant_optdepends_entry_of_the_same_name(self) -> None:
+        result = self.review(
+            self.pkgbuild("1.0", optdepends=(*self.OPTDEPENDS, "'bubblewrap: sandbox'")),
+            self.pkgbuild(
+                "1.1",
+                depends=self.inserted(self.DEPENDS, 4, "'bubblewrap'"),
+                optdepends=(*self.OPTDEPENDS, "'bubblewrap: sandbox'"),
+            ),
+            srcinfo=self.SRCINFO,
+        )
+
+        self.assertEqual([f.new_value for f in self.array_findings(result, "dependency-added")], ["bubblewrap"])
+        self.assertEqual(self.array_findings(result, "dependency-moved"), [])
+
+    def test_insertion_before_an_existing_skip_reports_the_shifted_skip_by_position(self) -> None:
+        sources = self.replaced(self.SOURCES, 4, "'local.patch'")
+        sums = self.replaced(self.SUMS, 4, "'SKIP'")
+        new_sources = self.inserted(sources, 1, "'https://new.example.org/new.tar.gz'")
+        result = self.review(
+            self.pkgbuild("1.0", sources=sources, sums=sums),
+            self.pkgbuild("1.1", sources=new_sources, sums=self.inserted(sums, 1, f"'{99:064x}'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        # Conservative: checksum entries are compared by position, so the SKIP
+        # that moved down one slot is shown against the hash it displaced.
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual([f.old_value for f in skips], [self.SUMS[5].strip("'")])
+        self.assertEqual(
+            [f.new_value for f in self.array_findings(result, "source-url-added")],
+            [url.strip("'") for url in new_sources if url != "'local.patch'"],
+        )
+
+    def test_new_skip_entry_inserted_before_an_existing_skip_is_reported(self) -> None:
+        sources = self.replaced(self.SOURCES, 4, "'local.patch'")
+        sums = self.replaced(self.SUMS, 4, "'SKIP'")
+        result = self.review(
+            self.pkgbuild("1.0", sources=sources, sums=sums),
+            self.pkgbuild(
+                "1.1",
+                sources=self.inserted(sources, 1, "'extra.patch'"),
+                sums=self.inserted(sums, 1, "'SKIP'"),
+            ),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual(
+            [(f.line_number, f.old_value) for f in skips],
+            [(37, self.SUMS[1].strip("'")), (41, self.SUMS[5].strip("'"))],
+        )
+
+    HEADER = ("pkgname=example-bin", "pkgrel=1")
+
+    def text(self, pkgver: str, *lines: str) -> str:
+        return "\n".join([*self.HEADER, f"pkgver={pkgver}", *lines, ""])
+
+    def test_removed_checksum_array_next_to_an_untouched_weaker_one_is_reported(self) -> None:
+        def sums(name: str) -> tuple[str, ...]:
+            return (f"{name}=(", *(f"    {value}" for value in self.SUMS), ")")
+
+        for first, second in (("sha256sums", "md5sums"), ("md5sums", "sha256sums")):
+            with self.subTest(first=first):
+                old = [*sums(first), *sums(second)]
+                kept = sums("md5sums")
+                result = self.review(self.text("1.0", *old), self.text("1.1", *kept), srcinfo=self.SRCINFO)
+
+                removed = self.array_findings(result, "checksum-array-removed")
+                self.assertEqual([(f.old_value, f.severity) for f in removed], [("sha256sums", Severity.HIGH)])
+
+    def test_md5_to_sha256_migration_is_not_reported_as_removal_or_weakening(self) -> None:
+        def sums(name: str) -> tuple[str, ...]:
+            return (f"{name}=(", *(f"    {value}" for value in self.SUMS), ")")
+
+        result = self.review(
+            self.text("1.0", *sums("md5sums")), self.text("1.1", *sums("sha256sums")), srcinfo=self.SRCINFO
+        )
+
+        self.assertEqual(self.array_findings(result, "checksum-array-removed"), [])
+        self.assertEqual(self.array_findings(result, "checksum-algorithm-weakened"), [])
+
+    def test_changed_long_checksum_array_of_another_algorithm_does_not_hide_a_new_skip(self) -> None:
+        b2 = ("'b1'", "'SKIP'", "'b3'", "'b4'", "'b5'", "'b6'")
+        filler = tuple(f"_var{n}={n}" for n in range(8))
+
+        def text(pkgver: str, sha: str, b2sums: tuple[str, ...]) -> str:
+            return self.text(pkgver, sha, *filler, "b2sums=(", *(f"    {value}" for value in b2sums), ")")
+
+        result = self.review(
+            text("1.0", f"sha256sums=({self.SUMS[0]} {self.SUMS[1]})", b2),
+            text("1.1", f"sha256sums=({self.SUMS[0]} 'SKIP' {self.SUMS[1]})", (*b2, "'b7'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual([(f.line_number, f.severity) for f in skips], [(4, Severity.HIGH)])
+
+    def test_dependency_also_listed_in_a_changed_long_array_is_still_reported_as_added(self) -> None:
+        make = (*(f"'tool{n}'" for n in range(1, 6)), "'foo-bin'")
+
+        def text(pkgver: str, *head: str, makedepends: tuple[str, ...]) -> str:
+            return self.text(pkgver, *head, "makedepends=(", *(f"    {value}" for value in makedepends), ")")
+
+        result = self.review(
+            text("1.0", makedepends=make),
+            text("1.1", "depends=('zlib' 'foo-bin')", makedepends=(*make, "'make'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        added = self.array_findings(result, "aur-dependency-added")
+        self.assertEqual([(f.new_value, f.severity) for f in added], [("foo-bin", Severity.MEDIUM)])
+
+    def test_source_array_inserted_above_a_same_named_array_is_reported(self) -> None:
+        helper = (
+            "_helper() {",
+            "  source=(",
+            *(f"    {value}" for value in self.SOURCES),
+            "  )",
+            "}",
+        )
+        result = self.review(
+            self.text("1.0", *helper),
+            self.text("1.1", "source=('https://github.com/evil/payload/archive/v1.tar.gz')", *helper),
+            srcinfo=self.SRCINFO,
+        )
+
+        self.assertEqual(
+            [f.new_value for f in self.array_findings(result, "source-url-added")],
+            ["https://github.com/evil/payload/archive/v1.tar.gz"],
+        )
+
+    def test_skip_inherited_from_a_removed_source_is_reported(self) -> None:
+        result = self.review(
+            self.text(
+                "1.0",
+                'source=("git+https://a.example/x.git" "https://a.example/p.tar.gz" "https://a.example/q.tar.gz")',
+                "sha256sums=('SKIP' 'aaaa' 'bbbb')",
+            ),
+            self.text(
+                "1.1",
+                'source=("https://a.example/p.tar.gz" "https://a.example/q2.tar.gz")',
+                "sha256sums=('aaaa' 'SKIP')",
+            ),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual([f.severity for f in skips], [Severity.HIGH])
+
+    def test_skip_inherited_from_a_removed_source_in_multi_line_arrays_is_reported(self) -> None:
+        sources = self.replaced(self.SOURCES, 7, "'git+https://host8.example.com/repo.git'")
+        sums = self.replaced(self.SUMS, 7, "'SKIP'")
+        result = self.review(
+            self.pkgbuild("1.0", sources=sources, sums=sums),
+            # Drop the git source and file7's hash and refresh file6's hash: the
+            # SKIP line stays in place but now covers the replaced file7 entry.
+            self.pkgbuild(
+                "1.1",
+                sources=(*sources[:6], "'https://host7.example.com/other.tar.gz'"),
+                sums=(*sums[:5], f"'{99:064x}'", sums[7]),
+            ),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual([f.severity for f in skips], [Severity.HIGH])
+
+    def test_reordered_same_named_array_does_not_hide_a_new_skip(self) -> None:
+        real = "source=('https://h.example/a.tar.gz' 'git+https://h.example/r.git#tag=v1')"
+        result = self.review(
+            self.text("1.0", "_helper() {", f"  {real}", "}", real, "sha256sums=('abc' 'SKIP')"),
+            self.text(
+                "1.1",
+                "_helper() {",
+                "  source=('git+https://h.example/r.git#tag=v1' 'https://h.example/a.tar.gz')",
+                "}",
+                real,
+                "sha256sums=('SKIP' 'def')",
+            ),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual([f.severity for f in skips], [Severity.HIGH])
+
+    def test_same_named_assignment_added_or_removed_next_to_another_is_not_a_domain_change(self) -> None:
+        real = ("source=(", *(f"    {value}" for value in self.SOURCES), ")")
+        dead = ("_dead() {", "  source=('https://mirror.example/a.tar.gz')", "}")
+
+        added = self.review(self.text("1.0", *real), self.text("1.1", *dead, *real), srcinfo=self.SRCINFO)
+        removed = self.review(self.text("1.0", *dead, *real), self.text("1.1", *real), srcinfo=self.SRCINFO)
+
+        self.assertEqual(self.array_findings(added, "source-domain-changed"), [])
+        self.assertEqual(
+            [f.new_value for f in self.array_findings(added, "source-url-added")],
+            ["https://mirror.example/a.tar.gz"],
+        )
+        self.assertEqual(self.array_findings(removed, "source-domain-changed"), [])
+        self.assertEqual(self.array_findings(removed, "source-url-added"), [])
+
+    def test_literal_version_bump_of_a_skip_entry_is_not_a_new_skip(self) -> None:
+        sources = self.replaced(self.SOURCES, 4, "'https://host5.example.com/file5-1.0.tar.gz'")
+        sums = self.replaced(self.SUMS, 4, "'SKIP'")
+        result = self.review(
+            self.pkgbuild("1.0", sources=sources, sums=sums),
+            self.pkgbuild(
+                "1.1",
+                sources=self.replaced(sources, 4, "'https://host5.example.com/file5-1.1.tar.gz'"),
+                sums=sums,
+            ),
+            srcinfo=self.SRCINFO,
+        )
+
+        self.assertEqual(self.array_findings(result, "checksum-skip-added"), [])
+
+    def test_host_change_to_a_host_already_used_in_the_same_array_is_still_high(self) -> None:
+        for url in (
+            "'https://host3.example.com/file2.tar.gz'",
+            self.SOURCES[2],  # exact duplicate of another entry
+        ):
+            with self.subTest(url=url):
+                result = self.review(
+                    self.pkgbuild("1.0"),
+                    self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 1, url)),
+                    srcinfo=self.SRCINFO,
+                )
+                found = self.array_findings(result, "source-domain-changed")
+                self.assertEqual(
+                    [(f.severity.name, f.old_value, f.new_value) for f in found],
+                    [("HIGH", self.SOURCES[1].strip("'"), url.strip("'"))],
+                )
+
+    def test_skip_replacing_the_hash_of_a_duplicate_source_is_reported_once(self) -> None:
+        sources = (self.SOURCES[0], self.SOURCES[1], self.SOURCES[0], *self.SOURCES[3:])
+        sums = (*self.SUMS[:2], f"'{77:064x}'", *self.SUMS[3:])
+        result = self.review(
+            self.pkgbuild("1.0", sources=sources, sums=sums),
+            self.pkgbuild("1.1", sources=sources, sums=self.replaced(sums, 2, "'SKIP'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual([(f.line_number, f.old_value) for f in skips], [(37, f"{77:064x}")])
+
+    def test_unchanged_long_arrays_with_a_version_bump_produce_no_array_findings(self) -> None:
+        # The sources/checksums disagree before and after the update and are far from the bump.
+        sums = self.SUMS[:-1]
+        result = self.review(self.pkgbuild("1.0", sums=sums), self.pkgbuild("1.1", sums=sums), srcinfo=self.SRCINFO)
+
+        self.assertEqual(result.findings, [])
+
+    def test_same_dependency_in_pkgbuild_and_srcinfo_is_reported_once(self) -> None:
+        old_srcinfo = self.SRCINFO + "\tdepends = dep1\n"
+        result = self.review(
+            self.pkgbuild("1.0"),
+            self.pkgbuild("1.1", depends=self.inserted(self.DEPENDS, 4, "'bubblewrap'")),
+            srcinfo=old_srcinfo,
+            new_srcinfo=old_srcinfo + "\tdepends = bubblewrap\n",
+        )
+
+        added = self.array_findings(result, "dependency-added")
+        self.assertEqual([(f.filename, f.new_value) for f in added], [("PKGBUILD", "bubblewrap")])
+
+    def test_refresh_is_blocked_by_a_mid_array_insertion(self) -> None:
+        cache = self.make_cache(
+            self.pkgbuild("1.0"),
+            self.pkgbuild(
+                "1.1",
+                sources=self.inserted(self.SOURCES, 4, "'http://new.example.org/payload.tar.gz'"),
+                sums=self.inserted(self.SUMS, 4, f"'{99:064x}'"),
+            ),
+            srcinfo=self.SRCINFO,
+        )
+
+        result = refresh_reviewed_baselines(
+            [AurUpdate("example-bin", "1.0-1", "1.1-1")],
+            cache,
+            installed_version_getter=lambda package: "1.1-1",
+            aur_package_checker=lambda package: False,
+        )
+
+        self.assertTrue(result.refresh_blocked)
+        self.assertFalse(result.reviews[0].baseline_refreshed)
+        self.assertEqual(cache.baseline_version("example-bin"), "1.0-1")
+
+    def test_array_context_diff_widens_only_changed_arrays_with_real_line_numbers(self) -> None:
+        old = self.pkgbuild("1.0", tail=self.DECOY_TAIL)
+        new = self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 4, "'x.tar.gz'"), tail=self.DECOY_TAIL)
+        old_dir, new_dir = self.root / "old", self.root / "new"
+        for directory, text in ((old_dir, old), (new_dir, new)):
+            directory.mkdir()
+            (directory / "PKGBUILD").write_text(text, encoding="utf-8")
+        plain, _errors = unified_diff_dirs(old_dir, new_dir)
+
+        extended, errors = array_context_diff(plain, {"PKGBUILD": old}, {"PKGBUILD": new})
+
+        self.assertEqual(errors, [])
+        assert extended is not None
+        changes = [line for line in extended.splitlines() if line[:1] in "+-" and line[:3] not in {"+++", "---"}]
+        self.assertEqual(
+            changes,
+            [
+                "-pkgver=1.0",
+                "+pkgver=1.1",
+                "-    'https://host5.example.com/file5.tar.gz'",
+                "+    'x.tar.gz'",
+            ],
+        )
+        # The pkgver hunk keeps its plain context: the depends array below it only
+        # shares context lines and is not pulled in. The second hunk starts at the
+        # source opener, five lines above the changed value.
+        self.assertEqual(
+            [line for line in extended.splitlines() if line.startswith("@@")],
+            ["@@ -1,5 +1,5 @@", "@@ -24,10 +24,10 @@"],
+        )
+        self.assertNotIn(self.DEPENDS[-1], extended)
+        self.assertNotIn("optdepends=(", extended)
+        self.assertNotIn("unused()", extended)
+
+    def test_array_context_diff_reports_missing_text_instead_of_dropping_it(self) -> None:
+        old = self.pkgbuild("1.0")
+        new = self.pkgbuild("1.1")
+        old_dir, new_dir = self.root / "old", self.root / "new"
+        for directory, text in ((old_dir, old), (new_dir, new)):
+            directory.mkdir()
+            (directory / "PKGBUILD").write_text(text, encoding="utf-8")
+        plain, _errors = unified_diff_dirs(old_dir, new_dir)
+
+        extended, errors = array_context_diff(plain, {"PKGBUILD": old}, {})
+
+        self.assertIsNone(extended)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("PKGBUILD", errors[0])
+
+    def test_array_analysis_of_8000_entry_arrays_is_fast(self) -> None:
+        count = 8000
+        sources = tuple(f"'https://e.com/n{n}'" for n in range(count))
+        sums = tuple(f"'{n:032x}'" for n in range(count))
+
+        def text(pkgver: str, sources: tuple[str, ...], sums: tuple[str, ...]) -> str:
+            return "\n".join(
+                ["pkgname=big", f"pkgver={pkgver}", "pkgrel=1",
+                 "source=(", *(f" {value}" for value in sources), ")",
+                 "md5sums=(", *(f" {value}" for value in sums), ")", ""]
+            )
+
+        moved = self.replaced(sources, count // 2, "'https://other.example.net/n4000'")
+        cache = self.make_cache(
+            text("1.0", sources, sums),
+            text("1.1", moved, self.replaced(sums, count // 2 + 1, "'SKIP'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        started = time.monotonic()
+        result = review_updates(
+            [AurUpdate("example-bin", "1.0-1", "1.1-1")],
+            cache,
+            aur_package_checker=lambda package: False,
+        )
+        elapsed = time.monotonic() - started
+
+        self.assertFalse(result.analysis_incomplete)
+        self.assertEqual(len(self.array_findings(result, "source-domain-changed")), 1)
+        self.assertEqual(len(self.array_findings(result, "checksum-skip-added")), 1)
+        self.assertLess(elapsed, 3.0)
+
+    def test_unreadable_baseline_pkgbuild_for_array_analysis_blocks_instead_of_being_dropped(self) -> None:
+        cache = self.make_cache(
+            self.pkgbuild("1.0"),
+            self.pkgbuild("1.1", sources=self.inserted(self.SOURCES, 4, "'http://new.example.org/p.tar.gz'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        with patch("aur_diff_sentinel.update_review._old_texts_from_baseline_dir", return_value={}):
+            result = refresh_reviewed_baselines(
+                [AurUpdate("example-bin", "1.0-1", "1.1-1")],
+                cache,
+                force=True,
+                installed_version_getter=lambda package: "1.1-1",
+                aur_package_checker=lambda package: False,
+            )
+
+        review = result.reviews[0]
+        self.assertEqual(len(review.analysis_errors), 1)
+        self.assertIn("array analysis", review.analysis_errors[0])
+        self.assertFalse(review.baseline_refreshed)
+
+
+class SourceUrlMergeRegressionTests(TempRootTestCase):
+    """Array findings that whole-array comparison and the merge of both views must keep."""
+
+    def results(self, old: str, new: str) -> dict[str, list[tuple[object, ...]]]:
+        """Return array findings of ``--diff`` (``scan_diff_text``) and ``updates`` for one change."""
+
+        def write(directory: Path, text: str) -> None:
+            directory.mkdir(parents=True)
+            (directory / "PKGBUILD").write_text(text, encoding="utf-8")
+
+        def summary(findings) -> list[tuple[object, ...]]:
+            return sorted(
+                (f.rule_id, f.severity.name, f.line_number, f.old_value, f.new_value)
+                for f in findings
+                if f.rule_id.startswith(("source-", "dependency-"))
+            )
+
+        write(self.root / "old", old)
+        write(self.root / "new", new)
+        diff, errors = unified_diff_dirs(self.root / "old", self.root / "new")
+        self.assertEqual(errors, [])
+
+        cache = AurCache(self.root / "cache", fetcher=lambda _update, target: write(target, new))
+        write(cache.baseline_dir("x"), old)
+        (cache.baseline_dir("x") / ".aur-sentinel-baseline-version").write_text("1-1", encoding="utf-8")
+        result = review_updates([AurUpdate("x", "1-1", "2-1")], cache, aur_package_checker=lambda _name: False)
+        self.assertFalse(result.analysis_incomplete)
+        return {"--diff": summary(scan_diff_text(diff)), "updates": summary(result.findings)}
+
+    def assert_both_modes(self, old: str, new: str, expected: list[tuple[object, ...]]) -> None:
+        for mode, findings in self.results(old, new).items():
+            with self.subTest(mode=mode):
+                self.assertEqual(findings, sorted(expected))
+
+    PAYLOAD = "https://github.com/attacker/payload/archive/x.tar.gz"
+
+    def test_added_url_is_not_absorbed_by_a_same_host_url_removed_in_a_function(self) -> None:
+        old = "\n".join([
+            "pkgname=x", "pkgver=1", "pkgrel=1",
+            "source=(", "  https://github.com/legit/proj/archive/v1.tar.gz", ")",
+            "sha256sums=(", "  abc", ")",
+            "_notes() {", "  source=(https://github.com/legit/proj/releases/notes.txt)", "}", "",
+        ])
+        new = "\n".join([
+            "pkgname=x", "pkgver=1", "pkgrel=1",
+            "source=(", "  https://github.com/legit/proj/archive/v1.tar.gz", f"  {self.PAYLOAD}", ")",
+            "sha256sums=(", "  abc", "  def", ")",
+            "_notes() {", "  source=()", "}", "",
+        ])
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 6, None, self.PAYLOAD)])
+
+    def test_added_url_is_not_absorbed_through_array_openers_inside_strings(self) -> None:
+        old = "\n".join([
+            "pkgname=x", "pkgver=1", "pkgrel=1",
+            "source=(", "  https://github.com/legit/proj/archive/v1.tar.gz", ")",
+            "sha256sums=(", "  abc", ")", "",
+        ])
+        new = "\n".join([
+            "pkgname=x", "pkgver=1", "pkgrel=1",
+            '_doc="', "md5sums_n=( note", '"',
+            "source=(", "  https://github.com/legit/proj/archive/v1.tar.gz", ")",
+            '_doc2="', "md5sums_n=( note", '"',
+            "sha256sums=(", "  abc", ")",
+            f"source+=({self.PAYLOAD})", "sha256sums+=(def)", "",
+        ])
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 16, None, self.PAYLOAD)])
+
+    def test_widened_view_swallowed_by_a_distant_opener_keeps_the_plain_diff_domain_change(self) -> None:
+        # The full-file parser sees ``md5sums_n=(`` inside the string as an array
+        # that runs to ``source=(...)``, so the widened hunk starts there and loses
+        # the source array; the plain diff's finding must still be reported.
+        head = "\n".join([
+            "pkgname=x", "pkgver=1", "pkgrel=1",
+            '_doc="', "md5sums_n=( note", '"',
+            *(f"_v{n}={n}" for n in range(5)), "",
+        ])
+        old = head + "source=('https://good.example.com/a.tar.gz')\nsha256sums=('abc')\n"
+        new = head + "source=('https://evil.example.net/a.tar.gz')\nsha256sums=('abc')\n"
+
+        self.assert_both_modes(old, new, [(
+            "source-domain-changed", "HIGH", 12,
+            "https://good.example.com/a.tar.gz", "https://evil.example.net/a.tar.gz",
+        )])
+
+    def test_several_findings_of_one_rule_on_one_line_are_all_kept(self) -> None:
+        old = "pkgname=x\npkgver=1\npkgrel=1\nmakedepends=(bar cargo baz)\nsource=()\nsha256sums=()\n"
+        new = (
+            "pkgname=x\npkgver=1\npkgrel=1\n"
+            "source=('https://evil1.example.net/a.tar.gz' 'https://evil2.example.net/b.tar.gz')\n"
+            "sha256sums=('abc' 'def')\n"
+        )
+
+        self.assert_both_modes(old, new, [
+            ("dependency-removed", "LOW", 4, "bar", None),
+            ("dependency-removed", "LOW", 4, "baz", None),
+            ("dependency-removed", "LOW", 4, "cargo", None),
+            ("source-url-added", "MEDIUM", 4, None, "https://evil1.example.net/a.tar.gz"),
+            ("source-url-added", "MEDIUM", 4, None, "https://evil2.example.net/b.tar.gz"),
+        ])
+
+    def test_url_made_effective_by_removing_a_later_override_is_reported(self) -> None:
+        old = "\n".join([
+            "pkgname=x",
+            "source=(", '  "https://b.org/y.zip"', '  "https://a.com/x.tar.gz"', ")",
+            'source=("https://a.com/x.tar.gz")', "",
+        ])
+        new = "\n".join([
+            "pkgname=x",
+            "source=(", '  "extra.patch"', '  "https://b.org/y.zip"', '  "https://a.com/x.tar.gz"', ")", "",
+        ])
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 4, None, "https://b.org/y.zip")])
+
+    def test_override_hidden_from_the_array_parser_does_not_hide_urls(self) -> None:
+        # The parser reads ``'x\'`` as an open string, so the override is
+        # swallowed by ``depends``; the URLs of the changed array are still compared.
+        old = "source=(\n  'https://evil.example/A.tar.gz'\n)\ndepends=('x\\')\nsource=('https://good.example/B.tar.gz')\n"
+        new = "source=(\n  'https://evil.example/A.tar.gz'\n  'local.patch'\n)\ndepends=('x\\')\n"
+
+        for mode, findings in self.results(old, new).items():
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    [finding for finding in findings if finding[0].startswith("source-")],
+                    [("source-url-added", "MEDIUM", 2, None, "https://evil.example/A.tar.gz")],
+                )
+
+    def test_override_outside_the_hunks_does_not_hide_urls(self) -> None:
+        pad = ["# pad%d" % n for n in range(40)]
+        old = "\n".join([
+            "source=(", "  'https://evil.example/A.tar.gz'", ")",
+            *pad[:30], "source=('https://good.example/B.tar.gz')", *pad[30:], "",
+        ])
+        new = "\n".join([
+            "source=(", "  'https://evil.example/A.tar.gz'", "  'local.patch'", ")",
+            *pad[:10], ": <<'EOF'", *pad[10:30], "source=('https://good.example/B.tar.gz')", *pad[30:], "",
+        ])
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 2, None, "https://evil.example/A.tar.gz")])
+
+    def test_unchanged_url_of_a_changed_array_is_compared_in_both_modes(self) -> None:
+        old = "\n".join([
+            "source=('https://a.example/1.tar.gz' 'local.patch')",
+            "source_extra=1",
+            "source_x86_64=(",
+            "  'https://b.example/3.tar.gz'",
+            ")",
+            "",
+        ])
+        new = "\n".join([
+            "source=('local.patch')",
+            "source_extra=1",
+            "source_x86_64=(",
+            "  'https://b.example/3.tar.gz'",
+            "  'another.patch'",
+            ")",
+            "",
+        ])
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 4, None, "https://b.example/3.tar.gz")])
+
+    def test_override_split_by_a_line_continuation_does_not_hide_urls(self) -> None:
+        head = ["pkgname=x", "pkgver=1", "pkgrel=1", "source=(",
+                "  https://good.example/a.tar.gz", "  https://good.example/b.tar.gz"]
+        old = "\n".join([*head, ")", *[""] * 5, "sou\\", "rce=(https://good.example/real.tar.gz)", ""])
+        new = "\n".join([*head, "  https://good.example/c.tar.gz", ")", *[""] * 5, ""])
+
+        self.assert_both_modes(old, new, [
+            ("source-url-added", "MEDIUM", line, None, f"https://good.example/{name}.tar.gz")
+            for line, name in ((5, "a"), (6, "b"), (7, "c"))
+        ])

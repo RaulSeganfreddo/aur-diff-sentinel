@@ -1467,3 +1467,213 @@ class ScannerTests(unittest.TestCase):
         )
         ids = {finding.rule_id for finding in scan_diff_text(hook)}
         self.assertTrue({"pacman-hook-added", "pacman-hook-exec", "scriptlet-package-manager"} <= ids)
+
+    def test_diff_insert_into_source_array_compares_every_visible_url(self) -> None:
+        # An override elsewhere may have left unchanged URLs ineffective in the
+        # baseline, so every URL of a changed array is compared.
+        text = diff(
+            " source=('https://example.com/a.tar.gz'",
+            "+        'https://example.com/b.tar.gz'",
+            "         'https://example.com/c.tar.gz')",
+            " pkgrel=1",
+            hunk="@@ -1,3 +1,4 @@",
+        )
+
+        urls = findings_with(scan_diff_text(text), "source-url-added")
+
+        self.assertEqual(
+            [finding.new_value for finding in urls],
+            [f"https://example.com/{name}.tar.gz" for name in "abc"],
+        )
+
+    def test_diff_host_change_to_a_host_used_elsewhere_in_the_array_is_still_reported(self) -> None:
+        text = diff(
+            " source=('https://one.example.com/a.tar.gz'",
+            "-        'https://two.example.com/b.tar.gz'",
+            "+        'https://three.example.com/c.tar.gz'",
+            "         'https://three.example.com/c.tar.gz')",
+            hunk="@@ -1,3 +1,3 @@",
+        )
+
+        changed = findings_with(scan_diff_text(text), "source-domain-changed")
+
+        self.assertEqual(
+            [(finding.old_value, finding.new_value) for finding in changed],
+            [("https://two.example.com/b.tar.gz", "https://three.example.com/c.tar.gz")],
+        )
+
+    def test_diff_skip_shifted_by_an_insertion_is_still_compared_by_position(self) -> None:
+        # Conservative: checksum entries are compared by position, never matched
+        # to "their" source, so a shifted SKIP is shown for manual review.
+        checksum = "0123456789abcdef" * 4
+        text = diff(
+            " source=('a.tar.gz'",
+            "+        'new.tar.gz'",
+            "         'local.patch')",
+            f" sha256sums=('{checksum}'",
+            f"+            '{checksum}'",
+            "             'SKIP')",
+            hunk="@@ -1,4 +1,6 @@",
+        )
+
+        skips = findings_with(scan_diff_text(text), "checksum-skip-added")
+
+        self.assertEqual([finding.line_number for finding in skips], [6])
+
+    def test_diff_skip_inherited_from_a_removed_source_is_reported(self) -> None:
+        text = diff(
+            '-source=("git+https://a.example/x.git" "https://a.example/p.tar.gz" "https://a.example/q.tar.gz")',
+            "-sha256sums=('SKIP' 'aaaa' 'bbbb')",
+            '+source=("https://a.example/p.tar.gz" "https://a.example/q2.tar.gz")',
+            "+sha256sums=('aaaa' 'SKIP')",
+        )
+
+        skips = findings_with(scan_diff_text(text), "checksum-skip-added")
+
+        self.assertEqual([finding.severity for finding in skips], [Severity.HIGH])
+
+    def test_diff_reordered_same_named_array_does_not_hide_a_new_skip(self) -> None:
+        text = diff(
+            " _helper() {",
+            "-  source=('https://h.example/a.tar.gz' 'git+https://h.example/r.git#tag=v1')",
+            "+  source=('git+https://h.example/r.git#tag=v1' 'https://h.example/a.tar.gz')",
+            " }",
+            " source=('https://h.example/a.tar.gz' 'git+https://h.example/r.git#tag=v1')",
+            "-sha256sums=('abc' 'SKIP')",
+            "+sha256sums=('SKIP' 'def')",
+        )
+
+        skips = findings_with(scan_diff_text(text), "checksum-skip-added")
+
+        self.assertEqual([finding.severity for finding in skips], [Severity.HIGH])
+
+    def test_diff_source_array_inserted_above_a_same_named_array_is_reported(self) -> None:
+        text = diff(
+            " pkgrel=1",
+            "+source=('https://github.com/evil/payload/archive/v1.tar.gz')",
+            " _helper() {",
+            "   source=('https://github.com/good/helper/archive/v1.tar.gz')",
+            " }",
+        )
+
+        urls = findings_with(scan_diff_text(text), "source-url-added")
+
+        self.assertEqual(
+            [finding.new_value for finding in urls],
+            ["https://github.com/evil/payload/archive/v1.tar.gz"],
+        )
+
+    def test_diff_same_named_assignment_added_or_removed_next_to_another_is_not_a_domain_change(self) -> None:
+        added = diff(
+            " pkgrel=1",
+            "+_dead() {",
+            "+  source=('https://mirror.example/a.tar.gz')",
+            "+}",
+            " source=('https://github.com/good/a.tar.gz')",
+        )
+        removed = diff(
+            " pkgrel=1",
+            "-_dead() {",
+            "-  source=('https://mirror.example/a.tar.gz')",
+            "-}",
+            " source=('https://github.com/good/a.tar.gz')",
+        )
+
+        added_findings = scan_diff_text(added)
+
+        self.assertEqual(findings_with(added_findings, "source-domain-changed"), [])
+        self.assertEqual(
+            [finding.new_value for finding in findings_with(added_findings, "source-url-added")],
+            ["https://mirror.example/a.tar.gz"],
+        )
+        self.assertEqual(scan_diff_text(removed), [])
+
+    def test_diff_unchanged_line_that_becomes_a_source_entry_is_reported(self) -> None:
+        text = diff(
+            "-_notes=(",
+            "+source=(",
+            "   'https://evil.example.net/payload.tar.gz'",
+            " )",
+        )
+
+        urls = findings_with(scan_diff_text(text), "source-url-added")
+
+        self.assertEqual(
+            [(finding.new_value, finding.line_number) for finding in urls],
+            [("https://evil.example.net/payload.tar.gz", 2)],
+        )
+
+    def test_diff_unchanged_url_of_a_changed_array_is_compared(self) -> None:
+        text = diff(
+            "-source=('https://a.example/1.tar.gz' 'local.patch')",
+            "+source=('local.patch')",
+            " source_extra=1",
+            " source_x86_64=(",
+            "   'https://b.example/3.tar.gz'",
+            "+  'another.patch'",
+            " )",
+        )
+
+        urls = findings_with(scan_diff_text(text), "source-url-added")
+
+        self.assertEqual([finding.new_value for finding in urls], ["https://b.example/3.tar.gz"])
+
+    def test_diff_unchanged_url_can_pair_with_a_url_removed_from_a_same_named_array(self) -> None:
+        # ``source+=`` may only now take effect without its earlier ``source=``
+        # values, so its unchanged URL is compared with the removed one.
+        text = diff(
+            "-source=('https://a.example/1.tar.gz' 'local.patch')",
+            "+source=('local.patch')",
+            " source_extra=1",
+            " source+=(",
+            "   'https://b.example/3.tar.gz'",
+            "+  'another.patch'",
+            " )",
+        )
+
+        changed = findings_with(scan_diff_text(text), "source-domain-changed")
+
+        self.assertEqual([(f.line_number, f.severity) for f in changed], [(4, Severity.HIGH)])
+
+    def test_diff_skip_replacing_hash_and_new_skip_entry_are_reported(self) -> None:
+        checksum = "0123456789abcdef" * 4
+        replaced = diff(
+            " source=('a.tar.gz' 'b.tar.gz')",
+            f"-sha256sums=('{checksum}' '{checksum}')",
+            f"+sha256sums=('{checksum}' 'SKIP')",
+            hunk="@@ -1,2 +1,2 @@",
+        )
+        added = diff(
+            " source=('a.tar.gz'",
+            "+        'new.tar.gz'",
+            "         'b.tar.gz')",
+            " sha256sums=('SKIP'",
+            "+            'SKIP'",
+            "             'SKIP')",
+            hunk="@@ -1,4 +1,6 @@",
+        )
+
+        self.assertEqual(len(findings_with(scan_diff_text(replaced), "checksum-skip-added")), 1)
+        self.assertEqual(len(findings_with(scan_diff_text(added), "checksum-skip-added")), 1)
+
+    def test_diff_mode_still_reports_a_count_mismatch_that_appears_only_in_context(self) -> None:
+        text = diff(
+            "-pkgver=1.0",
+            "+pkgver=1.1",
+            " source=('a.tar.gz'",
+            "         'b.patch')",
+            " sha256sums=('" + "0" * 64 + "')",
+            hunk="@@ -1,4 +1,4 @@",
+        )
+
+        self.assertEqual(len(findings_with(scan_diff_text(text), "checksum-count-mismatch")), 1)
+
+    def test_diff_mode_does_not_compare_values_of_an_array_whose_opener_is_outside_the_hunk(self) -> None:
+        text = diff(
+            "     'https://example.com/a.tar.gz'",
+            "+    'http://evil.example.net/b.tar.gz'",
+            "     'https://example.com/c.tar.gz'",
+            hunk="@@ -10,2 +10,3 @@",
+        )
+
+        self.assertEqual(findings_with(scan_diff_text(text), "source-url-added"), [])

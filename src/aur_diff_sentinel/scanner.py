@@ -178,6 +178,7 @@ def scan_diff_text(
     is_aur_package: Callable[[str], bool] | None = None,
     include_contextual: bool | None = None,
     new_texts: Mapping[str, str] | None = None,
+    array_diff_text: str | None = None,
 ) -> list[Finding]:
     include_contextual = rules is RULES if include_contextual is None else include_contextual
     lines = source_lines_from_diff(text, filename=filename, scriptlet_files=scriptlet_files)
@@ -200,7 +201,9 @@ def scan_diff_text(
             line_findings = _dedupe_findings(
                 [*line_findings, *sequence_findings(full_file_lines)]
             )
-    diff_findings = analyze_source_diff(text, is_aur_package=is_aur_package)
+    diff_findings = analyze_source_diff(
+        text, is_aur_package=is_aur_package, array_text=array_diff_text
+    )
     contextual_skip_locations = {
         (finding.filename, finding.line_number)
         for finding in diff_findings

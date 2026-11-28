@@ -217,6 +217,16 @@ analysis. Manual review is still required.
   substitution such as `x=$(curl … | bash)`.
 - In `--diff` mode, function context comes only from the lines inside each hunk;
   `updates` uses the full candidate file.
+- In `--diff` mode, a value inside a long multi-line array whose opening line is
+  outside the hunk context is not compared; `updates` widens the context to whole
+  changed arrays, as far as the parser can delimit them (a `)` inside a comment
+  ends an array early).
+- Checksum entries are compared by position, so an entry inserted before an
+  existing `SKIP` reports that `SKIP` as added.
+- Every source URL of a changed array is compared, so inserting one entry also
+  reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
+  An override elsewhere could have left them ineffective in the baseline, which
+  the text alone cannot rule out.
 - `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
 - Downloaded archives and upstream binaries are not inspected. A matching checksum
   does not establish that their contents are trustworthy.

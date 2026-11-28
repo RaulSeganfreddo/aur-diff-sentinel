@@ -56,6 +56,7 @@ class ParsedArray:
     values: tuple[ArrayValue, ...]
     sign: str = ""
     changed: bool = False
+    end_line_number: int = 0
 
     @property
     def suffix(self) -> str:
@@ -212,6 +213,7 @@ def _parsed_array(block: _ArrayBlock) -> ParsedArray:
         values=tuple(values),
         sign=block.sign,
         changed=block.changed,
+        end_line_number=block.lines[-1][0],
     )
 
 
