@@ -2,7 +2,47 @@ from __future__ import annotations
 
 import unittest
 
-from aur_diff_sentinel.pkgbuild_syntax import physical_lines
+from aur_diff_sentinel.pkgbuild_syntax import collect_arrays_from_text, merge_array_assignments, physical_lines
+
+
+class MergeArrayAssignmentsTests(unittest.TestCase):
+    @staticmethod
+    def merged(text: str) -> dict[str, tuple[str, int, list[tuple[str, int, int]]]]:
+        merged = merge_array_assignments(collect_arrays_from_text(text), key=lambda array: array.name)
+        return {
+            name: (array.operator, array.line_number, [(v.value, v.index, v.line_number) for v in array.values])
+            for name, array in merged.items()
+        }
+
+    def test_appends_reindex_values_and_keep_the_last_assignment(self) -> None:
+        text = "\n".join([
+            "source=(a b)",
+            "depends+=(x)",
+            "source+=(c)",
+            "depends+=(y z)",
+            "source+=(d)",
+        ])
+
+        self.assertEqual(self.merged(text), {
+            "source": ("+=", 5, [("a", 0, 1), ("b", 1, 1), ("c", 2, 3), ("d", 3, 5)]),
+            "depends": ("+=", 4, [("x", 0, 2), ("y", 1, 4), ("z", 2, 4)]),
+        })
+
+    def test_plain_assignment_discards_earlier_appends(self) -> None:
+        text = "\n".join([
+            "source=(a)",
+            "source+=(b)",
+            "source=(c)",
+            "source+=(d)",
+        ])
+
+        self.assertEqual(self.merged(text), {"source": ("+=", 4, [("c", 0, 3), ("d", 1, 4)])})
+
+    def test_a_single_assignment_is_returned_unchanged(self) -> None:
+        arrays = collect_arrays_from_text("source=(a b)")
+        merged = merge_array_assignments(arrays, key=lambda array: array.name)
+
+        self.assertIs(merged["source"], arrays[0])
 
 
 class PhysicalLinesTests(unittest.TestCase):

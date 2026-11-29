@@ -74,6 +74,34 @@ class UnifiedDiffTests(unittest.TestCase):
         self.assertEqual(filename_from_diff_header("--- a/PKGBUILD"), "PKGBUILD")
         self.assertEqual(filename_from_diff_header("+++ b/PKGBUILD"), "PKGBUILD")
 
+    def test_filename_from_diff_header_keeps_spaces_and_stops_at_a_tab(self) -> None:
+        cases = {
+            "--- a/PKGBUILD x": "PKGBUILD x",  # difflib
+            "+++ b/PKGBUILD x\t": "PKGBUILD x",  # git, for a name with spaces
+            "--- PKGBUILD x\t2026-11-29 10:00:00.000000000 +0100": "PKGBUILD x",  # GNU diff
+            "+++ b/PKGBUILD\r": "PKGBUILD",
+            "--- /dev/null\t1970-01-01 00:00:00.000000000 +0000": None,
+            "+++ /dev/null": None,
+            "--- /dev/null 1970-01-01 00:00:00": None,
+            "--- ": None,
+            # Only a tab ends the path: with spaces the date stays part of the name.
+            "--- a/PKGBUILD 2026-11-29": "PKGBUILD 2026-11-29",
+        }
+        for header, expected in cases.items():
+            with self.subTest(header=header):
+                self.assertEqual(filename_from_diff_header(header), expected)
+
+    def test_a_pkgbuild_lookalike_name_is_its_own_file(self) -> None:
+        text = "\n".join([
+            "--- a/PKGBUILD x",
+            "+++ b/PKGBUILD x",
+            "@@ -1 +1 @@",
+            "-one",
+            "+two",
+        ])
+
+        self.assertEqual({line.filename for line in iter_diff_lines(text)}, {"PKGBUILD x"})
+
     def test_iter_diff_files_reports_header_only_added_metadata(self) -> None:
         text = "\n".join(
             [

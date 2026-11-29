@@ -185,6 +185,39 @@ class RefactorRegressionTests(unittest.TestCase):
         moved_finding = next(finding for finding in scan_diff_text(moved) if finding.rule_id == "dependency-moved")
         self.assertEqual(moved_finding.change_type, "added")
 
+    def test_lookalike_pkgbuild_name_does_not_mix_into_the_real_pkgbuild_state(self) -> None:
+        diff = "\n".join([
+            "--- a/PKGBUILD",
+            "+++ b/PKGBUILD",
+            "@@ -1 +1 @@",
+            "-source=(https://good.example.org/a.tar.gz)",
+            "+source=(https://evil.example.net/a.tar.gz)",
+            "--- a/PKGBUILD x",
+            "+++ /dev/null",
+            "@@ -1 +0,0 @@",
+            "-source=(https://evil.example.net/a.tar.gz)",
+        ])
+
+        findings = [(f.filename, f.rule_id, f.severity) for f in scan_diff_text(diff)]
+
+        self.assertEqual(findings, [("PKGBUILD", "source-domain-changed", Severity.HIGH)])
+
+    def test_lookalike_pkgbuild_name_gets_line_rules_but_no_array_rules(self) -> None:
+        diff = _diff_section(
+            "+source=(https://evil.example.net/a.tar.gz)",
+            "+sha256sums=('SKIP')",
+            "+eval \"$payload\"",
+            filename="PKGBUILD x",
+            hunk="@@ -0,0 +1,3 @@",
+            new_file=True,
+        )
+
+        findings = {(f.filename, f.rule_id) for f in scan_diff_text(diff)}
+
+        self.assertIn(("PKGBUILD x", "eval-used"), findings)
+        self.assertNotIn("source-url-added", {rule_id for _filename, rule_id in findings})
+        self.assertEqual({filename for filename, _rule_id in findings}, {"PKGBUILD x"})
+
     def test_dependency_moved_reports_first_old_group_listing_the_name(self) -> None:
         moved = _diff_section(
             "-makedepends=(foo)",

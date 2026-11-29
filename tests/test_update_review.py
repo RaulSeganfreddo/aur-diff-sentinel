@@ -1941,3 +1941,52 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
             ("source-url-added", "MEDIUM", line, None, f"https://good.example/{name}.tar.gz")
             for line, name in ((5, "a"), (6, "b"), (7, "c"))
         ])
+
+
+class LookalikePkgbuildUpdateReviewTests(TempRootTestCase):
+    """A file named like ``PKGBUILD x`` must not mix into the real PKGBUILD state."""
+
+    def review(self, old_files: dict[str, str], new_files: dict[str, str]):
+        def write(directory: Path, files: dict[str, str]) -> None:
+            directory.mkdir(parents=True, exist_ok=True)
+            for name, text in files.items():
+                (directory / name).write_text(text, encoding="utf-8")
+
+        cache = AurCache(Path(tempfile.mkdtemp(dir=self.root)), fetcher=lambda _update, target: write(target, new_files))
+        write(cache.baseline_dir("example-bin"), old_files)
+        (cache.baseline_dir("example-bin") / ".aur-sentinel-baseline-version").write_text("1.0-1", encoding="utf-8")
+        result = review_updates(
+            [AurUpdate("example-bin", "1.0-1", "1.1-1")],
+            cache,
+            aur_package_checker=lambda package: False,
+        )
+        self.assertFalse(result.analysis_incomplete)
+        return result
+
+    @staticmethod
+    def pkgbuild(pkgver: str, url: str) -> str:
+        return f"pkgname=example-bin\npkgver={pkgver}\npkgrel=1\nsource=({url})\nsha256sums=('abc')\n"
+
+    def test_deleted_lookalike_file_does_not_hide_a_source_domain_change(self) -> None:
+        result = self.review(
+            {
+                "PKGBUILD": self.pkgbuild("1.0", "https://good.example.org/a.tar.gz"),
+                "PKGBUILD x": "source=(https://evil.example.net/a.tar.gz)\n",
+            },
+            {"PKGBUILD": self.pkgbuild("1.1", "https://evil.example.net/a.tar.gz")},
+        )
+
+        found = [(f.filename, f.severity) for f in result.findings if f.rule_id == "source-domain-changed"]
+        self.assertEqual(found, [("PKGBUILD", Severity.HIGH)])
+
+    def test_unchanged_pkgbuild_with_an_edited_lookalike_file_has_no_array_findings(self) -> None:
+        pkgbuild = self.pkgbuild("1.0", "https://good.example.org/a.tar.gz")
+        result = self.review(
+            {"PKGBUILD": pkgbuild, "PKGBUILD x": "source=(https://good.example.org/a.tar.gz)\n"},
+            {"PKGBUILD": pkgbuild, "PKGBUILD x": "source=(https://evil.example.net/a.tar.gz)\n"},
+        )
+
+        self.assertEqual(
+            [f.rule_id for f in result.findings if f.rule_id.startswith(("source-", "checksum-", "https-"))],
+            [],
+        )

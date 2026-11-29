@@ -173,17 +173,26 @@ def merge_array_assignments(
     *,
     key: Callable[[ParsedArray], ArrayKey],
 ) -> dict[ArrayKey, ParsedArray]:
-    merged: dict[ArrayKey, ParsedArray] = {}
+    # Values grow in a list per key, so many ``+=`` appends stay linear.
+    latest: dict[ArrayKey, ParsedArray] = {}
+    values: dict[ArrayKey, list[ArrayValue]] = {}
+    appended_keys: set[ArrayKey] = set()
     for array in arrays:
         array_key = key(array)
-        previous = merged.get(array_key)
-        if array.operator != "+=" or previous is None:
-            merged[array_key] = array
+        if array.operator != "+=" or array_key not in latest:
+            latest[array_key] = array
+            values[array_key] = list(array.values)
+            appended_keys.discard(array_key)
             continue
-        offset = len(previous.values)
-        appended = tuple(replace(value, index=offset + value.index) for value in array.values)
-        merged[array_key] = replace(array, values=(*previous.values, *appended))
-    return merged
+        collected = values[array_key]
+        offset = len(collected)
+        collected.extend(replace(value, index=offset + value.index) for value in array.values)
+        latest[array_key] = array
+        appended_keys.add(array_key)
+    return {
+        array_key: replace(array, values=tuple(values[array_key])) if array_key in appended_keys else array
+        for array_key, array in latest.items()
+    }
 
 
 def _parsed_array(block: _ArrayBlock) -> ParsedArray:
@@ -218,10 +227,18 @@ def _parsed_array(block: _ArrayBlock) -> ParsedArray:
 
 
 def filename_from_diff_header(line: str) -> str | None:
-    parts = line.split()
-    if len(parts) < 2 or parts[1] == "/dev/null":
+    """Return the path of a ``---``/``+++`` header, keeping spaces in the name.
+
+    The path ends at the first tab: GNU diff puts one before the timestamp and
+    git adds one after a name containing spaces. Splitting on any whitespace
+    instead would let ``PKGBUILD x`` pass for ``PKGBUILD``. A relative name
+    never starts with ``/dev/null``, so a space-separated date after it is
+    still the missing side of an added or deleted file.
+    """
+    _marker, separator, rest = line.partition(" ")
+    path = rest.split("\t", maxsplit=1)[0].rstrip("\r")
+    if not separator or not path or path == "/dev/null" or path.startswith("/dev/null "):
         return None
-    path = parts[1]
     return path[2:] if path.startswith(("a/", "b/")) else path
 
 
