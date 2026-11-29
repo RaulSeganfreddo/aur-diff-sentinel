@@ -124,6 +124,75 @@ class ArrayExtentTests(unittest.TestCase):
         )
 
 
+class BashArrayValueTests(unittest.TestCase):
+    """The BASH reader splits a whole array into words as Bash does, across lines."""
+
+    @staticmethod
+    def values(text: str, reader: ArrayReader = ArrayReader.BASH) -> list[list[tuple[str, int]]]:
+        return [
+            [(value.value, value.line_number) for value in array.values]
+            for array in collect_arrays_from_text(text, reader=reader)
+        ]
+
+    def test_words_continue_across_lines(self) -> None:
+        cases = {
+            # An unquoted word before a trailing backslash.
+            "source=(https://evil.example/x.tgz \\\n)": [[("https://evil.example/x.tgz", 1)]],
+            "source=('https://a/b' \\\n  https://evil.example/c \\\n)": [
+                [("https://a/b", 1), ("https://evil.example/c", 2)]
+            ],
+            # Backslash-newline is removed, so the two halves are one word.
+            "source=(https://ev\\\nil.example/x.tgz)": [[("https://evil.example/x.tgz", 1)]],
+            'source=("https://evil.exa\\\nmple/z")': [[("https://evil.example/z", 1)]],
+            # Quotes continue on the next line.
+            'source=("https://good/a" "\n" "https://evil.example/x")': [
+                [("https://good/a", 1), ("\n", 1), ("https://evil.example/x", 2)]
+            ],
+            "source=('https://good/a\nb' https://evil.example/y)": [
+                [("https://good/a\nb", 1), ("https://evil.example/y", 2)]
+            ],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.values(text), expected)
+
+    def test_quoting_and_comments_follow_bash(self) -> None:
+        cases = {
+            "depends=(foo#bar a # b c\n  d)": [[("foo#bar", 1), ("a", 1), ("d", 2)]],
+            # ``shlex`` (and so the legacy reader) drops an unquoted ``#fragment``.
+            "source=(git+https://example.org/r.git#tag=v1)": [[("git+https://example.org/r.git#tag=v1", 1)]],
+            'depends=("a\\$b\\"c\\\\d\\e" \'f\\g\' h\\ i)': [[('a$b"c\\d\\e', 1), ("f\\g", 1), ("h i", 1)]],
+            "depends=('' \"\" x)": [[("", 1), ("", 1), ("x", 1)]],
+            "depends=(a)b c": [[("a", 1)]],
+            # A carriage return ends a word as ``shlex`` reads it, but does not
+            # start one, so a following ``#`` is not a comment (as in ``scan_array_line``).
+            "depends=(a\r#b c)": [[("a", 1), ("#b", 1), ("c", 1)]],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.values(text), expected)
+
+    def test_legacy_reader_is_unchanged(self) -> None:
+        # The legacy reading keeps HEAD's per-line values, losses included.
+        self.assertEqual(self.values("source=(https://evil.example/x.tgz \\\n)", ArrayReader.LEGACY), [[]])
+        self.assertEqual(
+            self.values("source=(https://ev\\\nil.example/x.tgz)", ArrayReader.LEGACY),
+            [[("il.example/x.tgz", 2)]],
+        )
+
+    def test_ordinary_arrays_read_the_same_with_both_readers(self) -> None:
+        text = "\n".join([
+            "source=(\"$pkgname-$pkgver.tar.gz::https://example.org/$pkgver.tar.gz\"",
+            "        'fix.patch'  # local patch",
+            "        'git+https://example.org/repo.git#tag=v1')",
+            "sha256sums=('SKIP' 'abc'",
+            "            'def')",
+            "depends=(glibc 'python>=3.12')",
+        ])
+
+        self.assertEqual(self.values(text), self.values(text, ArrayReader.LEGACY))
+
+
 class PhysicalLinesTests(unittest.TestCase):
     def test_splits_only_on_newline(self) -> None:
         text = "one\ntwo\nthree"

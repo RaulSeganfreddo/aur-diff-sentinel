@@ -116,6 +116,15 @@ class ScannerTests(unittest.TestCase):
             [("checksum-skip", Severity.HIGH, 3)],
         )
 
+    def test_skipped_checksum_before_a_trailing_backslash_is_reported(self) -> None:
+        # Both readers used to drop the word before the backslash-newline.
+        text = lines("source=('https://example.org/a.tar.gz')", "sha256sums=(SKIP \\", ")")
+
+        self.assertEqual(
+            [(f.rule_id, f.severity, f.line_number) for f in scan_text(text) if f.rule_id == "checksum-skip"],
+            [("checksum-skip", Severity.HIGH, 2)],
+        )
+
     def test_skipped_checksum_is_reported_once_for_an_ordinary_pkgbuild(self) -> None:
         text = lines(
             "source=('https://example.org/a.tar.gz' 'b.patch')",

@@ -2103,6 +2103,29 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
 
         self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 3, None, "https://evil.example.net/b.tar.gz")])
 
+    # Splitting each line on its own dropped the word before a trailing
+    # backslash and every word of a line that ends inside quotes; the Bash
+    # reader splits the whole array as Bash does.
+    def test_word_before_a_trailing_backslash_is_not_dropped(self) -> None:
+        old = "source=('https://good.example.org/a.tar.gz')\n"
+        new = "source=(https://evil.example.net/a.tar.gz \\\n)\n"
+
+        self.assert_both_modes(old, new, [
+            ("source-domain-changed", "HIGH", 1, "https://good.example.org/a.tar.gz", "https://evil.example.net/a.tar.gz"),
+        ])
+
+    def test_words_after_quotes_across_lines_are_not_dropped(self) -> None:
+        old = "source=('https://good.example.org/a.tar.gz')\n"
+        new = "source=('https://good.example.org/a.tar.gz' 'notes\n' https://evil.example.net/b.tar.gz)\n"
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 2, None, "https://evil.example.net/b.tar.gz")])
+
+    def test_continued_lines_of_an_ordinary_update_add_no_finding(self) -> None:
+        old = "source=(https://example.org/a-1.tar.gz \\\n        fix.patch)\ndepends=(glibc \\\n         zlib)\n"
+        new = "source=(https://example.org/a-2.tar.gz \\\n        fix.patch)\ndepends=(glibc \\\n         zlib)\n"
+
+        self.assert_both_modes(old, new, [])
+
     def test_hash_inside_a_word_does_not_swallow_the_next_array(self) -> None:
         old = "depends=(foo#bar)\nsource=('https://good.example.org/a.tar.gz')\n"
         new = "depends=(foo#bar)\nsource=('https://evil.example.net/a.tar.gz')\n"

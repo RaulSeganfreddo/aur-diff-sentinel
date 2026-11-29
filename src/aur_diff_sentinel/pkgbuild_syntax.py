@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import NamedTuple, TypeVar
@@ -59,6 +59,10 @@ class ArrayReader(Enum):
 ARRAY_READERS = (ArrayReader.LEGACY, ArrayReader.BASH)
 # Unquoted characters after which a ``#`` starts a word, and so a comment.
 _WORD_BREAKS = frozenset(" \t|&;(<>")
+# Unquoted characters that end a word of an array.
+_BLANKS = frozenset(" \t\n\r")
+# Characters a backslash escapes inside double quotes.
+_DOUBLE_QUOTE_ESCAPES = frozenset('$`"\\\n')
 VCS_PREFIXES = ("git+", "hg+", "svn+", "bzr+")
 ArrayKey = TypeVar("ArrayKey", bound=Hashable)
 
@@ -242,36 +246,118 @@ def merge_array_assignments(
 
 
 def _parsed_array(block: _ArrayBlock) -> ParsedArray:
-    values: list[ArrayValue] = []
-    for line_number, content, state in block.lines:
-        assignment = ARRAY_START_RE.match(content)
-        value_content = assignment.group(3) if assignment else content
-        value_text = array_value_text(
-            value_content, state=LINE_START if assignment else state, reader=block.reader
+    words = _bash_array_words(block) if block.reader is ArrayReader.BASH else _legacy_array_words(block)
+    values = tuple(
+        ArrayValue(
+            name=block.name,
+            value=token,
+            index=index,
+            line_number=line_number,
+            line_content=content,
+            filename=block.filename,
+            sign=block.sign,
         )
-        for token in split_array_values(value_text, quoted_fallback=True) if value_text else ():
-            values.append(
-                ArrayValue(
-                    name=block.name,
-                    value=token,
-                    index=len(values),
-                    line_number=line_number,
-                    line_content=content,
-                    filename=block.filename,
-                    sign=block.sign,
-                )
-            )
+        for index, (token, line_number, content) in enumerate(words)
+    )
     return ParsedArray(
         name=block.name,
         operator=block.operator,
         filename=block.filename,
         line_number=block.line_number,
         line_content=block.line_content,
-        values=tuple(values),
+        values=values,
         sign=block.sign,
         changed=block.changed,
         end_line_number=block.lines[-1][0],
     )
+
+
+# (value, line number, line content) of each word of an array
+_ArrayWords = list[tuple[str, int, str]]
+
+
+def _legacy_array_words(block: _ArrayBlock) -> _ArrayWords:
+    words: _ArrayWords = []
+    for line_number, content, _state in block.lines:
+        assignment = ARRAY_START_RE.match(content)
+        value_text = _legacy_array_value_text(assignment.group(3) if assignment else content)
+        for token in split_array_values(value_text, quoted_fallback=True) if value_text else ():
+            words.append((token, line_number, content))
+    return words
+
+
+def _bash_array_words(block: _ArrayBlock) -> _ArrayWords:
+    """Split a whole array into words as Bash does.
+
+    Quotes, comments and the closing ``)`` follow ``scan_array_line``, but over
+    all the lines at once, so a word continues on the next line inside quotes
+    or after a trailing backslash (Bash removes backslash-newline). Inside
+    double quotes a backslash escapes only ``$``, a backquote, ``"``, ``\\``
+    and the newline. A carriage return ends a word, as ``shlex`` reads it. Each
+    word keeps the line it starts on.
+    """
+    words: _ArrayWords = []
+    word: list[str] | None = None
+    word_line = (block.line_number, block.line_content)
+    quote: str | None = None
+    word_start = True
+    chars = _array_chars(block)
+    for char, line in chars:
+        if quote == "'":
+            if char == "'":
+                quote = None
+                continue
+        elif quote == '"':
+            if char == '"':
+                quote = None
+                continue
+            if char == "\\":
+                following = next(chars, ("\n", line))[0]
+                if following == "\n":
+                    continue
+                char = following if following in _DOUBLE_QUOTE_ESCAPES else char + following
+        elif char == "\\":
+            char = next(chars, ("\n", line))[0]
+            if char == "\n":
+                continue
+            word_start = False
+        elif char in {"'", '"'}:
+            quote = char
+            word_start = False
+            char = ""
+        elif char == ")":
+            break
+        elif char in _BLANKS or (char == "#" and word_start):
+            if char == "#":
+                char = next((c for c, _line in chars if c == "\n"), "\n")
+            if word is not None:
+                words.append(("".join(word), *word_line))
+                word = None
+            word_start = char != "\r"
+            continue
+        else:
+            word_start = char in _WORD_BREAKS
+        if word is None:
+            word, word_line = [], line
+        word.append(char)
+    if word is not None:
+        words.append(("".join(word), *word_line))
+    return words
+
+
+def _array_chars(block: _ArrayBlock) -> Iterator[tuple[str, tuple[int, str]]]:
+    """Yield each character of an array after its ``(``, with its line, newlines included."""
+    for position, (line_number, content, _state) in enumerate(block.lines):
+        text = content
+        if position == 0:
+            assignment = ARRAY_START_RE.match(content)
+            text = assignment.group(3) if assignment else content
+            if text.startswith("("):
+                text = text[1:]
+        line = (line_number, content)
+        for char in text:
+            yield char, line
+        yield "\n", line
 
 
 def filename_from_diff_header(line: str) -> str | None:
@@ -406,29 +492,6 @@ def split_array_values(segment: str, *, quoted_fallback: bool = False) -> list[s
         if quoted_fallback:
             return [match.group(2) for match in QUOTED_VALUE_RE.finditer(segment)]
         return []
-
-
-def array_value_text(
-    content: str,
-    *,
-    state: LineState = LINE_START,
-    reader: ArrayReader = ArrayReader.LEGACY,
-) -> str:
-    if reader is ArrayReader.LEGACY:
-        return _legacy_array_value_text(content)
-    stripped = content.lstrip()
-    if stripped != content and state.quote is None:
-        # Only a blank ends a word in Bash; other stripped whitespace is text.
-        state = LineState(None, content[len(content) - len(stripped) - 1] in " \t")
-    content = stripped.rstrip()
-    if content.startswith("("):
-        content = content[1:]
-        if state.quote is None:
-            state = LINE_START
-    closing_paren_index = scan_array_line(content, state=state)[0]
-    if closing_paren_index is not None:
-        content = content[:closing_paren_index]
-    return content.strip()
 
 
 def _scan_line(content: str, state: LineState, reader: ArrayReader) -> tuple[int | None, LineState]:
