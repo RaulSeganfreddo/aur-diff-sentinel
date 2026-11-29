@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Callable
+from fnmatch import fnmatchcase
+from functools import lru_cache
 from urllib.parse import unquote
 from aur_diff_sentinel.correlation import review_units
 from aur_diff_sentinel.diff_findings import diff_finding
@@ -58,6 +60,16 @@ FORGE_HOSTS = frozenset({
     "api.github.com",
 })
 FORGE_OWNER_AFTER = {"api.github.com": "repos"}
+NEW_SOURCE_URL_RULE_IDS = frozenset({
+    "source-url-added",
+    "source-domain-changed",
+    "https-to-http-downgrade",
+    "source-owner-changed",
+    "vcs-ref-unpinned",
+})
+SHELL_EXPANSION_RE = re.compile(r"(\$(?:\{[^}]*\}|\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]))")
+TEMPLATE_MATCH_LIMIT = 64
+TEMPLATE_MAX_LENGTH = 4096
 UNENCRYPTED_SOURCE_SCHEMES = frozenset({"http", "ftp", "git", "svn", "bzr", "rsync"})
 VCS_URL_SCHEMES = frozenset({"git", "svn", "bzr"})
 PINNED_VCS_REFS = frozenset({"commit", "tag", "revision"})
@@ -380,11 +392,7 @@ def find_srcinfo_source_changes(text: str) -> list[Finding]:
             continue
         (removed if line.change_type == "removed" else added).append(value)
 
-    return [
-        finding
-        for finding in compare_source_urls(removed, added)
-        if finding.rule_id != "source-url-added"
-    ]
+    return compare_source_urls(removed, added)
 
 
 def dedupe_srcinfo_source_findings(
@@ -399,11 +407,121 @@ def dedupe_srcinfo_source_findings(
         for finding in existing
         if finding.rule_id in SRCINFO_URL_RULE_IDS and is_pkgbuild(finding.filename)
     }
+    covered = _srcinfo_urls_reported_by_pkgbuild(existing, srcinfo_findings, units)
     return [
         finding
-        for finding in srcinfo_findings
-        if (units[finding.filename], finding.rule_id, _srcinfo_dedupe_key(finding)) not in pkgbuild_url_changes
+        for index, finding in enumerate(srcinfo_findings)
+        if index not in covered
+        and (units[finding.filename], finding.rule_id, _srcinfo_dedupe_key(finding)) not in pkgbuild_url_changes
     ]
+
+
+def _srcinfo_urls_reported_by_pkgbuild(
+    existing: list[Finding],
+    srcinfo_findings: list[Finding],
+    units: dict[str | None, str | None],
+) -> set[int]:
+    """Return the indexes of ``.SRCINFO`` added URLs that match, one to one, a new URL the PKGBUILD reported.
+
+    A URL matches the same value, or a PKGBUILD value whose variables each stand for
+    part of one path segment; every other added URL is kept.
+    """
+    reported: dict[tuple[str | None, str | None, int, str], str] = {}
+    for finding in existing:
+        if finding.rule_id in NEW_SOURCE_URL_RULE_IDS and finding.new_value and is_pkgbuild(finding.filename):
+            key = (units[finding.filename], finding.filename, finding.line_number, finding.new_value)
+            reported.setdefault(key, source_without_alias(finding.new_value))
+    exact: dict[tuple[str | None, str], int] = {}
+    # Templates by package and endpoint, then by the literal text before their first variable.
+    templates: dict[tuple[str | None, tuple[str, str] | None], dict[str, list[str]]] = {}
+    for (unit, _filename, _line, _value), url in reported.items():
+        exact[(unit, url)] = exact.get((unit, url), 0) + 1
+        if "$" in url:
+            prefix = url[: url.index("$")]
+            templates.setdefault((unit, _source_endpoint(url)), {}).setdefault(prefix, []).append(url)
+    prefix_lengths = {key: sorted({len(prefix) for prefix in group}) for key, group in templates.items()}
+
+    added = [
+        (index, units[finding.filename], source_without_alias(finding.new_value or ""))
+        for index, finding in enumerate(srcinfo_findings)
+        if finding.rule_id == "source-url-added"
+    ]
+    covered: set[int] = set()
+    for index, unit, url in added:
+        if exact.get((unit, url), 0) > 0:
+            exact[(unit, url)] -= 1
+            covered.add(index)
+    for index, unit, url in added:
+        if index in covered:
+            continue
+        key = (unit, _source_endpoint(url))
+        group = templates.get(key, {})
+        attempts = 0
+        for length in prefix_lengths.get(key, [])[:TEMPLATE_MATCH_LIMIT]:
+            candidates = group.get(url[:length], [])
+            for position, template in enumerate(candidates[: TEMPLATE_MATCH_LIMIT - attempts]):
+                attempts += 1
+                if exact[(unit, template)] > 0 and _matches_template(template, url):
+                    exact[(unit, template)] -= 1
+                    candidates[position] = candidates[-1]
+                    candidates.pop()
+                    covered.add(index)
+                    break
+            if index in covered or attempts >= TEMPLATE_MATCH_LIMIT:
+                break
+    return covered
+
+
+def _matches_template(template: str, url: str) -> bool:
+    """Match a URL against a PKGBUILD value whose variables each cover part of one path segment.
+
+    A segment made only of variables, or a variable in a forge's owner segment, matches
+    nothing: the PKGBUILD finding would not show which account or path the URL names.
+    """
+    if len(template) > TEMPLATE_MAX_LENGTH or len(url) > TEMPLATE_MAX_LENGTH:
+        return False
+    segments = _template_segments(template)
+    url_segments = url.split("/")
+    if segments is None or len(segments) != len(url_segments):
+        return False
+    for (pattern, has_variable), url_segment in zip(segments, url_segments):
+        if not has_variable:
+            if pattern != url_segment:
+                return False
+            continue
+        decoded = unquote(url_segment)
+        if decoded in {".", ".."} or "/" in decoded or "\\" in decoded:
+            return False
+        if not fnmatchcase(url_segment, pattern):
+            return False
+    return True
+
+
+@lru_cache(maxsize=1024)
+def _template_segments(template: str) -> tuple[tuple[str, bool], ...] | None:
+    """Split a PKGBUILD URL into ``(fnmatch pattern, has a variable)`` per ``/`` segment.
+
+    Returns None when a variable fills a whole segment or a forge's owner segment.
+    """
+    segments: list[tuple[list[str], bool, bool]] = [([], False, False)]
+    for position, piece in enumerate(SHELL_EXPANSION_RE.split(template)):
+        if position % 2:
+            pattern, _has_variable, has_literal = segments[-1]
+            segments[-1] = ([*pattern, "*"], True, has_literal)
+            continue
+        for part_index, part in enumerate(piece.split("/")):
+            if part_index:
+                segments.append(([], False, False))
+            if part:
+                pattern, has_variable, _has_literal = segments[-1]
+                segments[-1] = ([*pattern, re.sub(r"([*?\[])", r"[\1]", part)], has_variable, True)
+    endpoint = _source_endpoint(template)
+    forge = _forge_host(endpoint[1]) if endpoint else ""
+    owner_index = 3 + (forge in FORGE_OWNER_AFTER)
+    for index, (_pattern, has_variable, has_literal) in enumerate(segments):
+        if has_variable and (not has_literal or (forge in FORGE_HOSTS and index == owner_index)):
+            return None
+    return tuple(("".join(pattern), has_variable) for pattern, has_variable, _ in segments)
 
 
 def _srcinfo_dedupe_key(finding: Finding) -> tuple[object, ...]:

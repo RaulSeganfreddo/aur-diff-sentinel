@@ -2056,6 +2056,19 @@ class LookalikePkgbuildUpdateReviewTests(TempRootTestCase):
         found = [(f.filename, f.severity) for f in result.findings if f.rule_id == "source-domain-changed"]
         self.assertEqual(found, [("PKGBUILD", Severity.HIGH)])
 
+    def test_source_added_only_in_srcinfo_is_reported(self) -> None:
+        srcinfo = "pkgbase = example-bin\n\tpkgver = {v}\n\tsource = https://good.example.org/a.tar.gz\n"
+        result = self.review(
+            {"PKGBUILD": self.pkgbuild("1.0", "https://good.example.org/a.tar.gz"), ".SRCINFO": srcinfo.format(v="1.0")},
+            {
+                "PKGBUILD": self.pkgbuild("1.1", 'https://good.example.org/a.tar.gz "$_extra"'),
+                ".SRCINFO": srcinfo.format(v="1.1") + "\tsource = https://evil.example.net/x.tar.gz\n",
+            },
+        )
+
+        found = [(f.filename, f.new_value) for f in result.findings if f.rule_id == "source-url-added"]
+        self.assertIn((".SRCINFO", "https://evil.example.net/x.tar.gz"), found)
+
     def test_unchanged_pkgbuild_with_an_edited_lookalike_file_has_no_array_findings(self) -> None:
         pkgbuild = self.pkgbuild("1.0", "https://good.example.org/a.tar.gz")
         result = self.review(
