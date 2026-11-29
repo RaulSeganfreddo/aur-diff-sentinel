@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from aur_diff_sentinel.array_context_diff import array_context_diff
+from aur_diff_sentinel.array_context_diff import array_context_diff, effective_array_changes
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
     AurCache,
@@ -21,6 +21,7 @@ from aur_diff_sentinel.cache import (
 )
 from aur_diff_sentinel.metadata_diff import analyze_metadata_tree_changes
 from aur_diff_sentinel.models import Finding
+from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ARRAY_READERS, ArrayReader
 from aur_diff_sentinel.provider import AurUpdate, is_aur_package, installed_version
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
@@ -320,6 +321,7 @@ def _review_metadata_changes(
         new_texts = _new_texts_from_latest_dir(diff_text, latest_dir)
         old_texts = _old_texts_from_baseline_dir(diff_text, cache.baseline_dir(package))
         array_diff_texts: dict[ArrayReader, str] = {}
+        effective_arrays: dict[ArrayReader, tuple[DiffArrays, ...]] = {}
         for reader in ARRAY_READERS:
             array_diff_text, array_errors = array_context_diff(
                 diff_text, old_texts, new_texts, reader=reader
@@ -327,12 +329,16 @@ def _review_metadata_changes(
             errors = [*errors, *array_errors]
             if array_diff_text is not None:
                 array_diff_texts[reader] = array_diff_text
+            effective_arrays[reader] = effective_array_changes(
+                diff_text, old_texts, new_texts, reader=reader
+            )
         findings = scan_diff_text(
             diff_text,
             scriptlet_files=scriptlet_files,
             is_aur_package=aur_package_checker,
             new_texts=new_texts,
             array_diff_texts=array_diff_texts,
+            effective_arrays=effective_arrays,
         )
     findings.extend(analyze_metadata_tree_changes(cache.baseline_dir(package), latest_dir))
     return _dedupe_findings(findings), list(dict.fromkeys(errors))

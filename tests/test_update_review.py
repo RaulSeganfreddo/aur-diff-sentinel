@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-from aur_diff_sentinel.array_context_diff import array_context_diff
+from aur_diff_sentinel.array_context_diff import array_context_diff, effective_array_changes
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
     AurCache,
@@ -1427,6 +1427,93 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
 
         self.assertEqual(len(self.array_findings(result, "checksum-skip-added")), 1)
 
+    GOOD = "'https://good.example.org/app-1.0.tar.gz'"
+    EVIL = "'https://evil.example.net/payload.tar.gz'"
+    PINNED = f"'{99:064x}'"
+    DEAD_ARRAYS = dict(sources=(EVIL,), sums=("'SKIP'",), depends=("'cargo'",))
+
+    def effective_view_findings(self, result) -> list[tuple[str, str | None, str | None]]:
+        rules = {
+            "source-domain-changed", "source-url-added", "checksum-skip-added",
+            "build-tool-dependency-added", "dependency-added",
+        }
+        return sorted(
+            (finding.rule_id, finding.old_value, finding.new_value)
+            for finding in result.findings
+            if finding.rule_id in rules
+        )
+
+    def test_removed_override_reports_the_values_that_become_effective(self) -> None:
+        # The later assignments override the first ones in the baseline, so
+        # removing them makes untouched array lines effective.
+        good, evil = self.GOOD.strip("'"), self.EVIL.strip("'")
+        cases = {
+            "override removed": ((), ("source-domain-changed", good, evil)),
+            "override made an append": (
+                ("", f"source+=({self.GOOD})", f"sha256sums+=({self.PINNED})", "depends+=('dep1')"),
+                ("source-url-added", None, evil),
+            ),
+            # The diff views match the effective values against the dead ones.
+            "override removed, dead lines retouched": ((), ("source-domain-changed", good, evil)),
+            "override moved before the dead lines": ((), ("source-domain-changed", good, evil)),
+        }
+        override = ("", f"source=({self.GOOD})", f"sha256sums=({self.PINNED})", "depends=('dep1')")
+        for name, (new_tail, source_finding) in cases.items():
+            with self.subTest(name=name):
+                new_layout = dict(self.DEAD_ARRAYS, tail=new_tail)
+                if name == "override removed, dead lines retouched":
+                    new_layout.update(
+                        sources=(f"{self.EVIL} ",), sums=("'SKIP' ",), depends=("'cargo' ",),
+                    )
+                if name == "override moved before the dead lines":
+                    new_layout["head"] = override[1:]
+                result = self.review(
+                    self.pkgbuild("1.0", **self.DEAD_ARRAYS, tail=override),
+                    self.pkgbuild("1.0", **new_layout),
+                    srcinfo=self.SRCINFO,
+                )
+
+                self.assertEqual(
+                    self.effective_view_findings(result),
+                    [
+                        ("build-tool-dependency-added", None, "cargo"),
+                        ("checksum-skip-added", self.PINNED.strip("'"), "SKIP"),
+                        source_finding,
+                    ],
+                )
+                cargo = self.array_findings(result, "build-tool-dependency-added")[0]
+                self.assertEqual(cargo.line_content.strip(), "'cargo'")
+
+    def test_unchanged_effective_values_add_no_finding(self) -> None:
+        override = ("", f"source=({self.GOOD})", f"sha256sums=({self.PINNED})", "depends=('dep1')")
+        cases = {
+            "dead assignment removed": (
+                self.pkgbuild(
+                    "1.0", head=(f"source=({self.EVIL})", "sha256sums=('SKIP')", "depends=('cargo')")
+                ),
+                self.pkgbuild("1.0"),
+            ),
+            "override reformatted": (
+                self.pkgbuild("1.0", **self.DEAD_ARRAYS, tail=override),
+                self.pkgbuild(
+                    "1.0", **self.DEAD_ARRAYS,
+                    tail=("", "source=(", f"    {self.GOOD}", ")", *override[2:]),
+                ),
+            ),
+            "override checksum updated": (
+                self.pkgbuild("1.0", **self.DEAD_ARRAYS, tail=override),
+                self.pkgbuild(
+                    "1.0", **self.DEAD_ARRAYS,
+                    tail=(*override[:2], f"sha256sums=('{98:064x}')", override[3]),
+                ),
+            ),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name=name):
+                result = self.review(old, new, srcinfo=self.SRCINFO)
+
+                self.assertEqual(self.effective_view_findings(result), [])
+
     def test_dependency_added_ignores_a_distant_optdepends_entry_of_the_same_name(self) -> None:
         result = self.review(
             self.pkgbuild("1.0", optdepends=(*self.OPTDEPENDS, "'bubblewrap: sandbox'")),
@@ -1651,7 +1738,9 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         self.assertEqual(self.array_findings(removed, "source-domain-changed"), [])
         self.assertEqual(self.array_findings(removed, "source-url-added"), [])
 
-    def test_literal_version_bump_of_a_skip_entry_is_not_a_new_skip(self) -> None:
+    def test_literal_version_bump_of_a_skip_entry_is_a_skip_on_a_new_source(self) -> None:
+        # The baseline never skipped the checksum of the new URL, as with short
+        # arrays that the diff shows whole.
         sources = self.replaced(self.SOURCES, 4, "'https://host5.example.com/file5-1.0.tar.gz'")
         sums = self.replaced(self.SUMS, 4, "'SKIP'")
         result = self.review(
@@ -1664,7 +1753,10 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
             srcinfo=self.SRCINFO,
         )
 
-        self.assertEqual(self.array_findings(result, "checksum-skip-added"), [])
+        self.assertEqual(
+            [(f.line_number, f.severity, f.old_value) for f in self.array_findings(result, "checksum-skip-added")],
+            [(39, Severity.HIGH, None)],
+        )
 
     def test_host_change_to_a_host_already_used_in_the_same_array_is_still_high(self) -> None:
         for url in (
@@ -1783,6 +1875,12 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
 
         self.assertIsNone(extended)
         self.assertEqual(len(errors), 1)
+        # The effective view skips the file: the error above already blocks the review.
+        self.assertEqual(effective_array_changes(plain, {"PKGBUILD": old}, {}), ())
+        self.assertEqual(len(effective_array_changes(plain, {"PKGBUILD": old}, {"PKGBUILD": new})), 0)
+        changed = new.replace(self.SOURCES[0], "'https://evil.example.net/x.tar.gz'")
+        (arrays,) = effective_array_changes(plain, {"PKGBUILD": old}, {"PKGBUILD": changed})
+        self.assertEqual([array.name for array in arrays.added], ["source"])
         self.assertIn("PKGBUILD", errors[0])
 
     def test_array_analysis_of_8000_entry_arrays_is_fast(self) -> None:
@@ -1906,7 +2004,22 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
             f"source+=({self.PAYLOAD})", "sha256sums+=(def)", "",
         ])
 
-        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 16, None, self.PAYLOAD)])
+        added = ("source-url-added", "MEDIUM", 16, None, self.PAYLOAD)
+        results = self.results(old, new)
+        self.assertEqual(results["--diff"], [added])
+        # The legacy reading of the whole new file loses the first source
+        # assignment to the opener inside the string, so the payload alone is
+        # its effective value and replaces the legit owner's URL.
+        self.assertEqual(
+            results["updates"],
+            sorted([
+                added,
+                (
+                    "source-owner-changed", "HIGH", 16,
+                    "https://github.com/legit/proj/archive/v1.tar.gz", self.PAYLOAD,
+                ),
+            ]),
+        )
 
     def test_widened_view_swallowed_by_a_distant_opener_keeps_the_plain_diff_domain_change(self) -> None:
         # The full-file parser sees ``md5sums_n=(`` inside the string as an array

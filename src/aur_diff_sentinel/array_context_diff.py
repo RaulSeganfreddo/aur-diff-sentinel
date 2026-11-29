@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from difflib import SequenceMatcher
 from itertools import accumulate
 
+from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayReader,
+    ParsedArray,
     collect_arrays_from_text,
     is_pkgbuild,
+    merge_array_assignments,
     physical_lines,
 )
 from aur_diff_sentinel.unified_diff import DiffFile, iter_diff_lines
@@ -52,6 +56,79 @@ def array_context_diff(
     if errors:
         return None, errors
     return ("\n".join(sections) if sections else None), []
+
+
+def effective_array_changes(
+    diff_text: str,
+    old_texts: Mapping[str, str],
+    new_texts: Mapping[str, str],
+    *,
+    reader: ArrayReader = ArrayReader.LEGACY,
+) -> tuple[DiffArrays, ...]:
+    """Compare the effective value of every array of each changed PKGBUILD.
+
+    An array's effective value is its last ``=`` assignment in the whole file
+    plus the ``+=`` appends after it. Removing a later override changes it
+    without touching the lines of the values that become effective, so no diff
+    view would show them. Every array whose effective value changed is
+    compared, whatever the diff touched: the diff views compare against dead
+    assignments too, so editing a dead assignment or reordering assignments
+    must not hide the change. One ``DiffArrays`` per file holds, as removed
+    and added, the old and new effective value of each array whose values
+    changed, and every effective value as state. Values keep their real line
+    numbers. Function bodies are not told apart: an assignment counts in file
+    order wherever it is.
+
+    Files whose text is missing are left out: ``array_context_diff`` reports them.
+    """
+    files = dict.fromkeys(line.file for line in iter_diff_lines(diff_text) if is_pkgbuild(line.filename))
+    changes: list[DiffArrays] = []
+    for file in files:
+        old_text = "" if file.old_filename is None else old_texts.get(file.old_filename)
+        new_text = "" if file.new_filename is None else new_texts.get(file.new_filename)
+        if old_text is None or new_text is None:
+            continue
+        old = _effective_arrays(old_text, file.filename, "-", reader)
+        new = _effective_arrays(new_text, file.filename, "+", reader)
+        changed = [
+            name for name in dict.fromkeys([*old, *new])
+            if _array_values(old.get(name)) != _array_values(new.get(name))
+        ]
+        if not changed:
+            continue
+        changes.append(
+            DiffArrays(
+                removed=tuple(old[name] for name in changed if name in old),
+                added=tuple(new[name] for name in changed if name in new),
+                old_state=_in_file_order(old),
+                new_state=_in_file_order(new),
+            )
+        )
+    return tuple(changes)
+
+
+def _effective_arrays(
+    text: str,
+    filename: str | None,
+    sign: str,
+    reader: ArrayReader,
+) -> dict[str, ParsedArray]:
+    merged = merge_array_assignments(
+        collect_arrays_from_text(text, filename=filename, reader=reader, sign=sign),
+        key=lambda array: array.name,
+    )
+    # Each value is now complete: the rules must not append it to another array.
+    return {name: replace(array, operator="=", changed=True) for name, array in merged.items()}
+
+
+def _array_values(array: ParsedArray | None) -> tuple[str, ...] | None:
+    return None if array is None else tuple(value.value for value in array.values)
+
+
+def _in_file_order(arrays: dict[str, ParsedArray]) -> tuple[ParsedArray, ...]:
+    # Rules that take the last array of a group (any checksum algorithm of a
+    # suffix) then pick the one assigned last, as in the file.
+    return tuple(sorted(arrays.values(), key=lambda array: array.line_number))
 
 
 def _text_for(

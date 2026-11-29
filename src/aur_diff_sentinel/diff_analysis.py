@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from aur_diff_sentinel.dependency_diff import (
     dedupe_srcinfo_dependency_findings,
@@ -9,7 +9,7 @@ from aur_diff_sentinel.dependency_diff import (
 )
 from aur_diff_sentinel.metadata_diff import find_added_metadata_files
 from aur_diff_sentinel.models import Finding, merge_array_findings
-from aur_diff_sentinel.pkgbuild_diff_parser import collect_diff_arrays
+from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays, collect_diff_arrays
 from aur_diff_sentinel.pkgbuild_syntax import ARRAY_READERS, ArrayReader
 from aur_diff_sentinel.source_checksum_diff import (
     compare_source_urls,
@@ -22,11 +22,17 @@ from aur_diff_sentinel.source_checksum_diff import (
 )
 
 
+# Over whole files, a name listed in two groups or a split package's own
+# depends would report these on most updates; the diff views still report them.
+EFFECTIVE_VIEW_SKIPPED_RULES = frozenset({"dependency-moved", "dependency-removed"})
+
+
 def analyze_source_diff(
     text: str,
     *,
     is_aur_package: Callable[[str], bool] | None = None,
     array_texts: Mapping[ArrayReader, str] | None = None,
+    effective_arrays: Mapping[ArrayReader, Sequence[DiffArrays]] | None = None,
 ) -> list[Finding]:
     """Analyze a source diff.
 
@@ -36,6 +42,11 @@ def analyze_source_diff(
     findings are added to those of ``text``, never substituted for them: the
     array rules merge every assignment they can see, so a wider view alone
     could hide what the plain diff reports. Every other check reads ``text``.
+
+    ``effective_arrays`` optionally maps an array reader to the changed
+    effective array values of whole files (see ``effective_array_changes``).
+    Their findings are added in the same way, except group changes and
+    removals of dependencies (``EFFECTIVE_VIEW_SKIPPED_RULES``).
 
     The array rules run once per array reader and the findings are united: a
     PKGBUILD can open an array inside a string and so desynchronise any single
@@ -51,6 +62,14 @@ def analyze_source_diff(
             reader_findings = merge_array_findings(
                 _array_findings(array_text, is_aur_package, reader), reader_findings
             )
+        effective = effective_arrays.get(reader) if effective_arrays else None
+        if effective:
+            effective_findings = [
+                finding
+                for finding in _findings_for_arrays(effective, is_aur_package)
+                if finding.rule_id not in EFFECTIVE_VIEW_SKIPPED_RULES
+            ]
+            reader_findings = merge_array_findings(reader_findings, effective_findings)
         # The first reader's findings are kept as they are, order included.
         array_findings = (
             reader_findings if array_findings is None else merge_array_findings(array_findings, reader_findings)
@@ -77,8 +96,15 @@ def _array_findings(
     is_aur_package: Callable[[str], bool] | None,
     reader: ArrayReader,
 ) -> list[Finding]:
+    return _findings_for_arrays(collect_diff_arrays(text, reader=reader).by_filename(), is_aur_package)
+
+
+def _findings_for_arrays(
+    arrays_by_file: Iterable[DiffArrays],
+    is_aur_package: Callable[[str], bool] | None,
+) -> list[Finding]:
     findings: list[Finding] = []
-    for scoped_arrays in collect_diff_arrays(text, reader=reader).by_filename():
+    for scoped_arrays in arrays_by_file:
         findings.extend(compare_source_urls(scoped_arrays.removed_values, scoped_arrays.added_values))
         findings.extend(find_removed_checksum_arrays(scoped_arrays))
         findings.extend(find_checksum_algorithm_weakening(scoped_arrays))

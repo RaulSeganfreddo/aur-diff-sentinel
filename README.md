@@ -208,6 +208,12 @@ analysis. Manual review is still required.
   reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
   An override elsewhere could have left them ineffective in the baseline, which
   the text alone cannot rule out.
+- `updates` also compares each array's effective value over the whole file (the
+  last `=` plus the `+=` after it), so removing or reordering an override is
+  reported even when the array lines are unchanged. Assignments count in file
+  order, including those in functions that never run, and this comparison does
+  not report dependency group changes or removals. In `--diff` mode, only the
+  diff is available, so such a change can go unreported.
 - `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
 - Downloaded archives and upstream binaries are not inspected. A matching checksum
   does not establish that their contents are trustworthy.

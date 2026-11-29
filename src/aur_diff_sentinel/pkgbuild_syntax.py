@@ -198,8 +198,9 @@ def collect_arrays_from_text(
     *,
     filename: str | None = None,
     reader: ArrayReader = ArrayReader.LEGACY,
+    sign: str = "",
 ) -> list[ParsedArray]:
-    collector = ArrayCollector(reader=reader)
+    collector = ArrayCollector(sign=sign, reader=reader)
     arrays: list[ParsedArray] = []
     for line_number, content in enumerate(physical_lines(text), start=1):
         array = collector.feed(
