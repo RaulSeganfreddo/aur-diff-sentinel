@@ -197,7 +197,9 @@ analysis. Manual review is still required.
   sees shell state outside the arrays, such as an array opener inside a string,
   and when the readings disagree the same entry can be reported under two rules.
 - Checksum entries are compared by position, so an entry inserted before an
-  existing `SKIP` reports that `SKIP` as added.
+  existing `SKIP` reports that `SKIP` as added. Each `SKIP` is also matched to
+  the source it now covers, so the same change can be reported on two lines,
+  and an unchanged `SKIP` is reported when its source is new or changed.
 - Every source URL of a changed array is compared, so inserting one entry also
   reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
   An override elsewhere could have left them ineffective in the baseline, which

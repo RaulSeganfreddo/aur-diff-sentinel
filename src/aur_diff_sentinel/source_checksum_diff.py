@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 from aur_diff_sentinel.correlation import review_units
@@ -10,13 +11,16 @@ from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.pkgbuild_analysis import checksum_skip_hint
 from aur_diff_sentinel.pkgbuild_diff_parser import (
     DiffArrays,
+    checksum_arrays_by_algorithm,
     checksum_arrays_by_suffix,
     paired_array_value,
     source_arrays_by_suffix,
 )
 from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayValue,
+    ParsedArray,
     array_suffix,
+    checksum_algorithm,
     is_checksum_name,
     is_pkgbuild,
     is_source_name,
@@ -218,19 +222,57 @@ def find_checksum_algorithm_weakening(arrays: DiffArrays) -> list[Finding]:
         if CHECKSUM_STRENGTH[new_algorithm] >= CHECKSUM_STRENGTH[old_algorithm]:
             continue
 
-        findings.append(
-            diff_finding(
-                rule_id="checksum-algorithm-weakened",
-                severity=Severity.HIGH,
-                message=f"Checksum algorithm changed from {old_array.name} to {new_array.name}",
-                hint="Changing to a weaker checksum algorithm reduces review confidence.",
-                location=new_array,
-                old_value=old_array.name,
-                new_value=new_array.name,
-            )
-        )
+        findings.append(_weakening_finding(old_array, new_array))
+
+    # The comparison above pairs the last assigned arrays of a suffix, whatever
+    # their algorithms, so dropping the strongest of several arrays could go
+    # unreported. Compare the strongest algorithm before and after as well.
+    old_by_suffix = _checksum_arrays_per_suffix(arrays.old_state)
+    new_by_suffix = _checksum_arrays_per_suffix(arrays.new_state)
+    reported = {(finding.line_number, finding.old_value, finding.new_value) for finding in findings}
+    for suffix in _changed_suffixes(arrays, is_checksum_name):
+        old_array = max(old_by_suffix.get(suffix, ()), key=_checksum_strength, default=None)
+        new_array = max(new_by_suffix.get(suffix, ()), key=_checksum_strength, default=None)
+        if old_array is None or new_array is None:
+            continue
+        if _checksum_strength(new_array) >= _checksum_strength(old_array):
+            continue
+        finding = _weakening_finding(old_array, new_array)
+        if (finding.line_number, finding.old_value, finding.new_value) not in reported:
+            findings.append(finding)
 
     return findings
+
+
+def _weakening_finding(old_array: ParsedArray, new_array: ParsedArray) -> Finding:
+    return diff_finding(
+        rule_id="checksum-algorithm-weakened",
+        severity=Severity.HIGH,
+        message=f"Checksum algorithm changed from {old_array.name} to {new_array.name}",
+        hint="Changing to a weaker checksum algorithm reduces review confidence.",
+        location=new_array,
+        old_value=old_array.name,
+        new_value=new_array.name,
+    )
+
+
+def _changed_suffixes(arrays: DiffArrays, predicate: Callable[[str], bool]) -> dict[str, None]:
+    """Suffixes, in order, of the changed arrays whose names match ``predicate``."""
+    return dict.fromkeys(
+        array.suffix.lower() for array in (*arrays.removed, *arrays.added) if predicate(array.name)
+    )
+
+
+def _checksum_strength(array: ParsedArray) -> int:
+    return CHECKSUM_STRENGTH[array.checksum_algorithm or ""]
+
+
+def _checksum_arrays_per_suffix(arrays: tuple[ParsedArray, ...]) -> dict[str, list[ParsedArray]]:
+    """The checksum arrays of each suffix, one per algorithm."""
+    per_suffix: dict[str, list[ParsedArray]] = {}
+    for (suffix, _), array in checksum_arrays_by_algorithm(arrays).items():
+        per_suffix.setdefault(suffix, []).append(array)
+    return per_suffix
 
 
 def find_checksum_count_mismatches(arrays: DiffArrays) -> list[Finding]:
@@ -240,49 +282,160 @@ def find_checksum_count_mismatches(arrays: DiffArrays) -> list[Finding]:
 
     for suffix, source_array in source_arrays.items():
         checksum_array = checksum_arrays.get(suffix)
-        if (
-            checksum_array is None
-            or not source_array.values
-            or not checksum_array.values
-            or len(source_array.values) == len(checksum_array.values)
-        ):
-            continue
+        if checksum_array is not None and _counts_differ(source_array, checksum_array):
+            findings.append(_count_mismatch_finding(source_array, checksum_array))
 
-        findings.append(
-            diff_finding(
-                rule_id="checksum-count-mismatch",
-                severity=Severity.MEDIUM,
-                message="Source and checksum counts differ",
-                hint="Each source entry should normally have a matching checksum entry.",
-                location=checksum_array,
-                old_value=str(len(source_array.values)),
-                new_value=str(len(checksum_array.values)),
-            )
-        )
+    # Every algorithm is checked, not only the last assigned array of a suffix.
+    reported = {finding.line_number for finding in findings}
+    for (suffix, _), checksum_array in checksum_arrays_by_algorithm(arrays.new_state).items():
+        source_array = source_arrays.get(suffix)
+        if (
+            source_array is not None
+            and checksum_array.line_number not in reported
+            and _counts_differ(source_array, checksum_array)
+        ):
+            findings.append(_count_mismatch_finding(source_array, checksum_array))
+            reported.add(checksum_array.line_number)
 
     return findings
+
+
+def _counts_differ(source_array: ParsedArray, checksum_array: ParsedArray) -> bool:
+    return bool(source_array.values) and bool(checksum_array.values) and (
+        len(source_array.values) != len(checksum_array.values)
+    )
+
+
+def _count_mismatch_finding(source_array: ParsedArray, checksum_array: ParsedArray) -> Finding:
+    return diff_finding(
+        rule_id="checksum-count-mismatch",
+        severity=Severity.MEDIUM,
+        message="Source and checksum counts differ",
+        hint="Each source entry should normally have a matching checksum entry.",
+        location=checksum_array,
+        old_value=str(len(source_array.values)),
+        new_value=str(len(checksum_array.values)),
+    )
 
 
 def find_added_checksum_skips(arrays: DiffArrays) -> list[Finding]:
     old_checksums_by_suffix = checksum_arrays_by_suffix(arrays.old_state)
+    old_checksums_by_algorithm = checksum_arrays_by_algorithm(arrays.old_state)
     new_sources_by_suffix = source_arrays_by_suffix(arrays.new_state)
     findings: list[Finding] = []
 
     for new_value in (value for value in arrays.added_values if is_checksum_name(value.name) and value.value):
+        if new_value.value != "SKIP":
+            continue
         old_value = paired_array_value(new_value, old_checksums_by_suffix)
-        if new_value.value == "SKIP" and old_value != "SKIP":
-            source_value = paired_array_value(new_value, new_sources_by_suffix)
-            severity = Severity.MEDIUM if is_vcs_source(source_value) else Severity.HIGH
-            findings.append(
-                diff_finding(
-                    rule_id="checksum-skip-added",
-                    severity=severity,
-                    message="Checksum SKIP added",
-                    hint=checksum_skip_hint(severity, added=True),
-                    location=new_value,
-                    old_value=old_value,
-                    new_value=new_value.value,
-                )
+        if old_value == "SKIP":
+            # The value above may come from another algorithm's array: a SKIP
+            # replacing a real checksum must not hide behind an old SKIP there.
+            same_algorithm = old_checksums_by_algorithm.get(
+                (array_suffix(new_value.name).lower(), checksum_algorithm(new_value.name))
             )
+            if same_algorithm is not None:
+                old_value = _value_at(same_algorithm, new_value.index)
+        if old_value != "SKIP":
+            source_value = paired_array_value(new_value, new_sources_by_suffix)
+            findings.append(_skip_added_finding(new_value, old_value, source_value))
+
+    findings.extend(_inherited_checksum_skips(arrays, findings))
+    return findings
+
+
+def _inherited_checksum_skips(arrays: DiffArrays, reported: list[Finding]) -> list[Finding]:
+    """Report SKIPs that now apply to a source the baseline verified, or lacked.
+
+    Deleting a source and a checksum, or replacing a source, moves an existing
+    SKIP onto another source without adding one, so each SKIP of a suffix whose
+    sources or checksums changed is checked against the source it now covers.
+    """
+    old_sources = source_arrays_by_suffix(arrays.old_state)
+    new_sources = source_arrays_by_suffix(arrays.new_state)
+    old_checksums = checksum_arrays_by_algorithm(arrays.old_state)
+    old_checksums_per_suffix = _checksum_arrays_per_suffix(arrays.old_state)
+    changed = _changed_suffixes(arrays, lambda name: is_source_name(name) or is_checksum_name(name))
+    severities = list(Severity)  # most severe first
+    # The most severe checksum-skip-added already reported on each line.
+    reported_lines: dict[tuple[str | None, int], int] = {}
+    for finding in reported:
+        line = (finding.filename, finding.line_number)
+        reported_lines[line] = min(reported_lines.get(line, len(severities)), severities.index(finding.severity))
+    old_positions: dict[str, dict[str, list[int]]] = {}
+    previous: dict[tuple[str, str | None, str], str | None] = {}
+    findings: list[Finding] = []
+
+    for (suffix, algorithm), new_array in checksum_arrays_by_algorithm(arrays.new_state).items():
+        new_source = new_sources.get(suffix)
+        if suffix not in changed or new_source is None:
+            continue
+        if suffix not in old_positions:
+            # Without an old source array, every source is new to the baseline.
+            positions: dict[str, list[int]] = {}
+            old_source = old_sources.get(suffix)
+            for old in old_source.values if old_source is not None else ():
+                positions.setdefault(_source_identity(old.value), []).append(old.index)
+            old_positions[suffix] = positions
+        same_algorithm = old_checksums.get((suffix, algorithm))
+        compared = [same_algorithm] if same_algorithm is not None else old_checksums_per_suffix.get(suffix, [])
+        for value in new_array.values:
+            if value.value != "SKIP" or value.index >= len(new_source.values):
+                continue
+            source = new_source.values[value.index].value
+            identity = _source_identity(source)
+            key = (suffix, algorithm, identity)
+            if key not in previous:
+                previous[key] = _first_verified_checksum(old_positions[suffix].get(identity), compared)
+            old_value = previous[key]
+            if old_value == "SKIP":
+                continue
+            finding = _skip_added_finding(value, old_value, source)
+            line = (value.filename, value.line_number)
+            # A line already reported at least as severely is not reported again.
+            if reported_lines.get(line, len(severities)) > severities.index(finding.severity):
+                findings.append(finding)
+                reported_lines[line] = severities.index(finding.severity)
 
     return findings
+
+
+def _first_verified_checksum(positions: list[int] | None, old_arrays: list[ParsedArray]) -> str | None:
+    """``"SKIP"`` if the baseline skipped the source at every position, else its old checksum.
+
+    A source the baseline lacked, or had no checksum for, gives ``None``. The
+    old array of the same algorithm decides when there is one; otherwise every
+    old checksum of the source must be SKIP.
+    """
+    if not positions:
+        return None
+    for index in positions:
+        for old_value in [_value_at(array, index) for array in old_arrays] or [None]:
+            if old_value != "SKIP":
+                return old_value
+    return "SKIP"
+
+
+def _source_identity(source: str) -> str:
+    """Compare sources without their alias, and VCS sources without the ref."""
+    source = source_without_alias(source)
+    if is_vcs_source(source):
+        source = source.partition("#")[0]
+    return source
+
+
+def _value_at(array: ParsedArray, index: int) -> str | None:
+    return array.values[index].value if index < len(array.values) else None
+
+
+def _skip_added_finding(new_value: ArrayValue, old_value: str | None, source: str | None) -> Finding:
+    severity = Severity.MEDIUM if is_vcs_source(source) else Severity.HIGH
+    return diff_finding(
+        rule_id="checksum-skip-added",
+        severity=severity,
+        message="Checksum SKIP added",
+        hint=checksum_skip_hint(severity, added=True),
+        location=new_value,
+        old_value=old_value,
+        new_value=new_value.value,
+    )

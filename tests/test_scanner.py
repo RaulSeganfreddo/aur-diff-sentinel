@@ -1676,7 +1676,221 @@ class ScannerTests(unittest.TestCase):
         )
 
         self.assertEqual(len(findings_with(scan_diff_text(replaced), "checksum-skip-added")), 1)
-        self.assertEqual(len(findings_with(scan_diff_text(added), "checksum-skip-added")), 1)
+        # Line 5 covers new.tar.gz, a source the baseline lacked; line 6 is the
+        # positional comparison, which sees a SKIP at an index the old array lacked.
+        self.assertEqual(
+            [finding.line_number for finding in findings_with(scan_diff_text(added), "checksum-skip-added")],
+            [5, 6],
+        )
+
+    def test_dropping_the_strongest_checksum_array_is_reported_as_weakening(self) -> None:
+        sha256 = "0" * 64
+        md5 = "1" * 32
+        cases = {
+            "md5-changed": (
+                " source=('https://example.com/a.tar.gz')",
+                f"-sha256sums=('{sha256}')",
+                f"-md5sums=('{md5}')",
+                f"+md5sums=('{'2' * 32}')",
+            ),
+            "md5-untouched": (
+                " source=('https://example.com/a.tar.gz')",
+                f" md5sums=('{md5}')",
+                f"-sha256sums=('{sha256}')",
+            ),
+        }
+        for name, lines in cases.items():
+            with self.subTest(name=name):
+                old_count = sum(1 for line in lines if line[0] in " -")
+                new_count = sum(1 for line in lines if line[0] in " +")
+                findings = scan_diff_text(diff(*lines, hunk=f"@@ -1,{old_count} +1,{new_count} @@"))
+                weakened = findings_with(findings, "checksum-algorithm-weakened")
+                self.assertEqual(
+                    [(f.severity, f.line_number, f.old_value, f.new_value) for f in weakened],
+                    [(Severity.HIGH, 2, "sha256sums", "md5sums")],
+                )
+                self.assertEqual(findings_with(findings, "checksum-array-removed"), [])
+
+    def test_keeping_or_raising_the_strongest_checksum_is_not_weakening(self) -> None:
+        sha256 = "0" * 64
+        cases = {
+            "sha256-to-sha512": (
+                " source=('https://example.com/a.tar.gz')",
+                f"-sha256sums=('{sha256}')",
+                f"+sha512sums=('{'3' * 128}')",
+            ),
+            "md5-dropped-sha256-kept": (
+                " source=('https://example.com/a.tar.gz')",
+                f" sha256sums=('{sha256}')",
+                f"-md5sums=('{'1' * 32}')",
+            ),
+        }
+        for name, lines in cases.items():
+            with self.subTest(name=name):
+                old_count = sum(1 for line in lines if line[0] in " -")
+                new_count = sum(1 for line in lines if line[0] in " +")
+                findings = scan_diff_text(diff(*lines, hunk=f"@@ -1,{old_count} +1,{new_count} @@"))
+                self.assertEqual(findings_with(findings, "checksum-algorithm-weakened"), [])
+
+    def test_skip_replacing_a_hash_is_reported_when_another_algorithm_already_skips(self) -> None:
+        text = diff(
+            " source=('https://example.com/a.tar.gz')",
+            f"-sha256sums=('{'0' * 64}')",
+            "+sha256sums=('SKIP')",
+            " b2sums=('SKIP')",
+            hunk="@@ -1,3 +1,3 @@",
+        )
+
+        skips = findings_with(scan_diff_text(text), "checksum-skip-added")
+
+        self.assertEqual([(f.severity, f.line_number, f.old_value) for f in skips], [(Severity.HIGH, 2, "0" * 64)])
+
+    def test_skip_kept_for_its_algorithm_is_not_reported_when_another_algorithm_has_a_hash(self) -> None:
+        text = diff(
+            " source=('https://example.com/a.tar.gz')",
+            f" b2sums=('{'0' * 128}')",
+            "-sha256sums=('SKIP')",
+            '+sha256sums=("SKIP")',
+            hunk="@@ -1,3 +1,3 @@",
+        )
+
+        self.assertEqual(findings_with(scan_diff_text(text), "checksum-skip-added"), [])
+
+    def test_count_mismatch_is_checked_for_every_checksum_algorithm(self) -> None:
+        sha256 = "0" * 64
+        mismatched = diff(
+            "-pkgver=1.0",
+            "+pkgver=1.1",
+            " source=('a.tar.gz' 'b.patch')",
+            f" md5sums=('{'1' * 32}')",
+            f" sha256sums=('{sha256}' '{sha256}')",
+            hunk="@@ -1,4 +1,4 @@",
+        )
+        matching = diff(
+            "-pkgver=1.0",
+            "+pkgver=1.1",
+            " source=('a.tar.gz' 'b.patch')",
+            f" md5sums=('{'1' * 32}' '{'1' * 32}')",
+            f" sha256sums=('{sha256}' '{sha256}')",
+            hunk="@@ -1,4 +1,4 @@",
+        )
+
+        mismatches = findings_with(scan_diff_text(mismatched), "checksum-count-mismatch")
+        self.assertEqual([(f.line_number, f.old_value, f.new_value) for f in mismatches], [(3, "2", "1")])
+        self.assertEqual(findings_with(scan_diff_text(matching), "checksum-count-mismatch"), [])
+
+    def test_skip_inherited_by_another_source_is_reported(self) -> None:
+        sha256 = "0" * 64
+        cases = {
+            # The git source and the tarball's hash are deleted: the git
+            # source's SKIP now covers the tarball, and no SKIP is added.
+            "deletions-only": (
+                (
+                    " source=(",
+                    "-  'git+https://example.com/repo.git'",
+                    "   'https://example.com/a.tar.gz'",
+                    " )",
+                    " sha256sums=(",
+                    "   'SKIP'",
+                    f"-  '{sha256}'",
+                    " )",
+                ),
+                [(Severity.HIGH, 5)],
+            ),
+            # The checksum line is untouched.
+            "source-replaced": (
+                (
+                    "-source=('git+https://example.com/repo.git')",
+                    "+source=('https://example.com/a.tar.gz')",
+                    " sha256sums=('SKIP')",
+                ),
+                [(Severity.HIGH, 2)],
+            ),
+            "vcs-source-replaced": (
+                (
+                    "-source=('git+https://example.com/repo.git')",
+                    "+source=('git+https://elsewhere.example.net/repo.git')",
+                    " sha256sums=('SKIP')",
+                ),
+                [(Severity.MEDIUM, 2)],
+            ),
+            # The baseline had a SKIP but no source array.
+            "source-array-added": (
+                (
+                    "+source=('https://example.com/a.tar.gz')",
+                    " sha256sums=('SKIP')",
+                ),
+                [(Severity.HIGH, 2)],
+            ),
+            # The first SKIP is new for a VCS source (MEDIUM); the second now
+            # covers the tarball the baseline verified, on the same line (HIGH).
+            "swap-on-one-line": (
+                (
+                    "-source=('https://example.com/a.tar.gz' 'git+https://example.com/repo.git')",
+                    "+source=('git+https://example.com/repo.git' 'https://example.com/a.tar.gz')",
+                    f"-sha256sums=('{sha256}' 'SKIP')",
+                    "+sha256sums=('SKIP' 'SKIP')",
+                ),
+                [(Severity.HIGH, 2), (Severity.MEDIUM, 2)],
+            ),
+        }
+        for name, (lines, expected) in cases.items():
+            with self.subTest(name=name):
+                old_count = sum(1 for line in lines if line[0] in " -")
+                new_count = sum(1 for line in lines if line[0] in " +")
+                skips = findings_with(
+                    scan_diff_text(diff(*lines, hunk=f"@@ -1,{old_count} +1,{new_count} @@")),
+                    "checksum-skip-added",
+                )
+                self.assertEqual(sorted((f.severity, f.line_number) for f in skips), sorted(expected))
+
+    def test_skips_kept_by_their_own_sources_are_not_reported(self) -> None:
+        sha256 = "0" * 64
+        cases = {
+            "vcs-source-dropped": (
+                " source=(",
+                "-  'git+https://example.com/one.git'",
+                "   'git+https://example.com/two.git'",
+                " )",
+                " sha256sums=(",
+                "   'SKIP'",
+                "-  'SKIP'",
+                " )",
+            ),
+            "vcs-ref-bumped-with-a-new-hash": (
+                "-source=('https://example.com/a-1.0.tar.gz' 'git+https://example.com/sub.git#commit=aaa')",
+                "+source=('https://example.com/a-1.1.tar.gz' 'git+https://example.com/sub.git#commit=bbb')",
+                f"-sha256sums=('{sha256}' 'SKIP')",
+                f"+sha256sums=('{'1' * 64}' 'SKIP')",
+            ),
+            "alias-added-to-a-vcs-source": (
+                "-source=('git+https://example.com/repo.git')",
+                "+source=('repo::git+https://example.com/repo.git')",
+                " sha256sums=('SKIP')",
+            ),
+        }
+        for name, lines in cases.items():
+            with self.subTest(name=name):
+                old_count = sum(1 for line in lines if line[0] in " -")
+                new_count = sum(1 for line in lines if line[0] in " +")
+                findings = scan_diff_text(diff(*lines, hunk=f"@@ -1,{old_count} +1,{new_count} @@"))
+                self.assertEqual(findings_with(findings, "checksum-skip-added"), [])
+
+    def test_ordinary_update_with_new_hashes_reports_no_checksum_findings(self) -> None:
+        text = diff(
+            "-pkgver=1.0",
+            "+pkgver=1.1",
+            ' source=("https://example.com/$pkgname-$pkgver.tar.gz" "fix.patch")',
+            f"-sha256sums=('{'0' * 64}' '{'1' * 64}')",
+            f"+sha256sums=('{'2' * 64}' '{'1' * 64}')",
+            f"-b2sums=('{'3' * 128}' '{'4' * 128}')",
+            f"+b2sums=('{'5' * 128}' '{'4' * 128}')",
+            hunk="@@ -1,4 +1,4 @@",
+        )
+
+        rule_ids = {finding.rule_id for finding in scan_diff_text(text)}
+
+        self.assertEqual(rule_ids & {rule for rule in rule_ids if rule.startswith("checksum-")}, set())
 
     def test_diff_mode_still_reports_a_count_mismatch_that_appears_only_in_context(self) -> None:
         text = diff(

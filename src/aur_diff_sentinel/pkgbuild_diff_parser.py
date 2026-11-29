@@ -119,7 +119,18 @@ def source_arrays_by_suffix(arrays: tuple[ParsedArray, ...]) -> dict[str, Parsed
 
 
 def checksum_arrays_by_suffix(arrays: tuple[ParsedArray, ...]) -> dict[str, ParsedArray]:
+    """Map each suffix to its last assigned checksum array, whatever the algorithm."""
     return _arrays_by_suffix(arrays, is_checksum_name)
+
+
+def checksum_arrays_by_algorithm(
+    arrays: tuple[ParsedArray, ...],
+) -> dict[tuple[str, str | None], ParsedArray]:
+    """Map each (suffix, algorithm) pair to its checksum array, appends merged."""
+    return merge_array_assignments(
+        (array for array in arrays if is_checksum_name(array.name)),
+        key=lambda array: (array.suffix.lower(), array.checksum_algorithm),
+    )
 
 
 def _arrays_by_suffix(

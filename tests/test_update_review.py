@@ -1307,6 +1307,24 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         skips = self.array_findings(result, "checksum-skip-added")
         self.assertEqual([(f.filename, f.line_number, f.old_value) for f in skips], [("PKGBUILD", 40, f"{6:064x}")])
 
+    def test_skip_inherited_through_deletions_in_long_arrays_is_reported(self) -> None:
+        git = "'git+https://example.com/repo.git'"
+        old_sources = (git, *self.SOURCES[1:])
+        old_sums = ("'SKIP'", *self.SUMS[1:])
+        # The git source and the second file's hash are deleted, so the SKIP
+        # now covers file2, which the baseline verified.
+        result = self.review(
+            self.pkgbuild("1.0", sources=old_sources, sums=old_sums),
+            self.pkgbuild("1.1", sources=self.SOURCES[1:], sums=("'SKIP'", *self.SUMS[2:])),
+            srcinfo=self.SRCINFO,
+        )
+
+        skips = self.array_findings(result, "checksum-skip-added")
+        self.assertEqual(
+            [(f.severity, f.filename, f.old_value) for f in skips],
+            [(Severity.HIGH, "PKGBUILD", f"{2:064x}")],
+        )
+
     def test_mid_array_domain_change_and_https_downgrade_are_high(self) -> None:
         cases = {
             "source-domain-changed": ("'https://elsewhere.example.net/file5.tar.gz'", "host5.example.com"),
