@@ -6,7 +6,7 @@ from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import NamedTuple, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -366,7 +366,31 @@ def is_vcs_source(source: str | None) -> bool:
     if source is None:
         return False
     lowered = source_without_alias(source).lower()
-    return lowered.startswith(VCS_PREFIXES) or urlparse(lowered).path.endswith(".git")
+    return lowered.startswith(VCS_PREFIXES) or parse_url(lowered).path.endswith(".git")
+
+
+URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+URL_NETLOC_END_RE = re.compile(r"[/?#]")
+
+
+def parse_url(url: str) -> ParseResult:
+    """Parse a URL like ``urlparse``, falling back to a plain split where it raises.
+
+    ``urlparse`` rejects some netlocs (an unbalanced ``[``, characters that
+    change under NFKC normalization) that package metadata can still contain;
+    the fallback keeps their scheme and host comparable instead of failing.
+    """
+    try:
+        return urlparse(url)
+    except ValueError:
+        scheme, separator, rest = url.partition("://")
+        if not separator or not URL_SCHEME_RE.fullmatch(scheme):
+            return ParseResult("", "", url, "", "", "")
+        end = URL_NETLOC_END_RE.search(rest)
+        netloc, remainder = (rest, "") if end is None else (rest[: end.start()], rest[end.start():])
+        path, _, fragment = remainder.partition("#")
+        path, _, query = path.partition("?")
+        return ParseResult(scheme.lower(), netloc, path, "", query, fragment)
 
 
 def source_without_alias(source: str) -> str:

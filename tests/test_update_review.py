@@ -1307,6 +1307,33 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         skips = self.array_findings(result, "checksum-skip-added")
         self.assertEqual([(f.filename, f.line_number, f.old_value) for f in skips], [("PKGBUILD", 40, f"{6:064x}")])
 
+    def test_vcs_domain_change_and_unpinning_in_long_arrays_are_reported(self) -> None:
+        old_git = "'git+https://github.com/alice/tool.git#tag=v1'"
+        cases = {
+            "source-domain-changed": ("'git+https://evil.example/tool.git#tag=v1'", Severity.HIGH),
+            "vcs-ref-unpinned": ("'git+https://github.com/alice/tool.git#branch=main'", Severity.MEDIUM),
+        }
+        for rule_id, (new_git, severity) in cases.items():
+            with self.subTest(rule_id=rule_id):
+                result = self.review(
+                    self.pkgbuild("1.0", sources=self.replaced(self.SOURCES, 5, old_git)),
+                    self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 5, new_git)),
+                    srcinfo=self.SRCINFO,
+                )
+                findings = self.array_findings(result, rule_id)
+                self.assertEqual(
+                    [(f.severity, f.new_value) for f in findings], [(severity, new_git.strip("'"))]
+                )
+
+    def test_malformed_source_url_does_not_stop_the_review(self) -> None:
+        result = self.review(
+            self.pkgbuild("1.0"),
+            self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 5, "'https://[evil.example/x.tar.gz'")),
+            srcinfo=self.SRCINFO,
+        )
+        findings = self.array_findings(result, "source-domain-changed")
+        self.assertEqual([f.new_value for f in findings], ["https://[evil.example/x.tar.gz"])
+
     def test_skip_inherited_through_deletions_in_long_arrays_is_reported(self) -> None:
         git = "'git+https://example.com/repo.git'"
         old_sources = (git, *self.SOURCES[1:])

@@ -119,7 +119,7 @@ EXPLANATIONS: dict[str, Explanation] = {
         summary="source URL added",
     ),
     "https-to-http-downgrade": Explanation(
-        what="A source URL changed from HTTPS to HTTP.",
+        what="A source URL changed from HTTPS to HTTP or another unencrypted transport such as FTP or git://.",
         why="Downgrading transport security exposes downloads to interception and modification.",
         inspect="Verify that the HTTP URL is intentional and that the source can be verified through other means.",
         summary="HTTPS changed to HTTP",
@@ -129,6 +129,12 @@ EXPLANATIONS: dict[str, Explanation] = {
         why="A changed source host can indicate a meaningful upstream or supply-chain change.",
         inspect="Verify that the new domain is expected, official, and consistent with upstream release notes.",
         summary="source domain changed",
+    ),
+    "vcs-ref-unpinned": Explanation(
+        what="A VCS source that named a commit, tag, or revision now names a branch or no ref.",
+        why="A branch is resolved when the package is built, so the fetched code can change without a PKGBUILD update.",
+        inspect="Check why the ref changed and whether the branch is expected and maintained by upstream.",
+        summary="VCS ref unpinned",
     ),
     "checksum-array-removed": Explanation(
         what="An entire checksum array was removed from the PKGBUILD.",

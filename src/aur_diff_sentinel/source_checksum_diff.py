@@ -3,11 +3,9 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Callable
-from urllib.parse import urlparse
-
 from aur_diff_sentinel.correlation import review_units
 from aur_diff_sentinel.diff_findings import diff_finding
-from aur_diff_sentinel.models import Finding, Severity
+from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
 from aur_diff_sentinel.pkgbuild_analysis import checksum_skip_hint
 from aur_diff_sentinel.pkgbuild_diff_parser import (
     DiffArrays,
@@ -25,6 +23,7 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     is_pkgbuild,
     is_source_name,
     is_vcs_source,
+    parse_url,
     source_without_alias,
     srcinfo_key_value,
 )
@@ -32,7 +31,11 @@ from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 
 SRCINFO_SOURCE_RE = re.compile(r"^\s*(source(?:_[a-z0-9_]+)?)\s*=\s*(\S+)")
-SRCINFO_URL_RULE_IDS = frozenset({"source-domain-changed", "https-to-http-downgrade"})
+SRCINFO_URL_RULE_IDS = frozenset({"source-domain-changed", "https-to-http-downgrade", "vcs-ref-unpinned"})
+UNENCRYPTED_SOURCE_SCHEMES = frozenset({"http", "ftp", "git", "svn", "bzr", "rsync"})
+VCS_URL_SCHEMES = frozenset({"git", "svn", "bzr"})
+PINNED_VCS_REFS = frozenset({"commit", "tag", "revision"})
+URL_USERINFO_RE = re.compile(r"[A-Za-z0-9._~%!$&'()*+,;=:-]*")
 
 
 CHECKSUM_STRENGTH = {
@@ -50,9 +53,23 @@ def compare_source_urls(
     removed: list[ArrayValue],
     added: list[ArrayValue],
 ) -> list[Finding]:
+    """Compare source URLs, keeping the HTTP(S)-only comparison and adding one over every scheme with a host."""
+    findings = _compare_url_groups(
+        _source_url_groups(removed), _source_url_groups(added), _append_url_change_findings,
+    )
+    host_findings = _compare_url_groups(
+        _host_source_groups(removed), _host_source_groups(added), _append_host_change_findings,
+    )
+    host_findings.extend(_unpinned_vcs_findings(removed, added))
+    return merge_array_findings(findings, host_findings)
+
+
+def _compare_url_groups(
+    old_groups: dict[tuple[str | None, str], list[ArrayValue]],
+    new_groups: dict[tuple[str | None, str], list[ArrayValue]],
+    append_change_findings: Callable[[list[Finding], ArrayValue, ArrayValue], None],
+) -> list[Finding]:
     findings: list[Finding] = []
-    old_groups = _source_url_groups(removed)
-    new_groups = _source_url_groups(added)
 
     for key, new_urls in new_groups.items():
         old_list = old_groups.get(key, [])
@@ -71,7 +88,7 @@ def compare_source_urls(
 
         paired_count = min(len(old_urls), len(unmatched_new))
         for old_url, new_url in zip(old_urls[:paired_count], unmatched_new[:paired_count]):
-            _append_url_change_findings(findings, old_url, new_url)
+            append_change_findings(findings, old_url, new_url)
         for new_url in unmatched_new[paired_count:]:
             findings.append(
                 diff_finding(
@@ -91,9 +108,137 @@ def compare_source_urls(
 def _source_url_groups(values: list[ArrayValue]) -> dict[tuple[str | None, str], list[ArrayValue]]:
     groups: dict[tuple[str | None, str], list[ArrayValue]] = {}
     for value in values:
-        if is_source_name(value.name) and urlparse(source_without_alias(value.value)).scheme in {"http", "https"}:
+        if is_source_name(value.name) and parse_url(source_without_alias(value.value)).scheme in {"http", "https"}:
             groups.setdefault((value.filename, array_suffix(value.name)), []).append(value)
     return groups
+
+
+def _host_source_groups(values: list[ArrayValue]) -> dict[tuple[str | None, str], list[ArrayValue]]:
+    groups: dict[tuple[str | None, str], list[ArrayValue]] = {}
+    for value in values:
+        if is_source_name(value.name) and _source_endpoint(value.value) is not None:
+            groups.setdefault((value.filename, array_suffix(value.name)), []).append(value)
+    return groups
+
+
+def _source_endpoint(source: str) -> tuple[str, str] | None:
+    """Return the transport scheme (without a ``git+``-style prefix) and host of a source URL."""
+    parsed = parse_url(source_without_alias(source))
+    scheme = parsed.scheme.rpartition("+")[2]
+    host = _netloc_host(parsed.netloc)
+    if not scheme or not host or scheme == "file":
+        return None
+    return scheme, host
+
+
+def _netloc_host(netloc: str) -> str:
+    """Lowercase a netloc without plain userinfo; unusual userinfo keeps the whole netloc."""
+    userinfo, separator, host = netloc.rpartition("@")
+    if separator and URL_USERINFO_RE.fullmatch(userinfo):
+        return host.lower()
+    return netloc.lower()
+
+
+def _repository_key(repository: str) -> tuple[str, str] | None:
+    """Identify a VCS repository by host and path, ignoring spelling that names the same one."""
+    parsed = parse_url(repository)
+    host = _netloc_host(parsed.netloc)
+    path = parsed.path.rstrip("/")
+    path = path.removesuffix(".git").rstrip("/")
+    return (host, path) if host or path else None
+
+
+def _append_host_change_findings(
+    findings: list[Finding],
+    old_url: ArrayValue,
+    new_url: ArrayValue,
+) -> None:
+    old_endpoint = _source_endpoint(old_url.value)
+    new_endpoint = _source_endpoint(new_url.value)
+    if old_endpoint is None or new_endpoint is None:
+        return
+    (old_scheme, old_host), (new_scheme, new_host) = old_endpoint, new_endpoint
+    if old_scheme == "https" and new_scheme in UNENCRYPTED_SOURCE_SCHEMES:
+        findings.append(
+            diff_finding(
+                rule_id="https-to-http-downgrade",
+                severity=Severity.HIGH,
+                message=f"Source URL changed from HTTPS to {new_scheme.upper()}",
+                hint="A transport security downgrade should be reviewed carefully.",
+                location=new_url,
+                old_value=old_url.value,
+                new_value=new_url.value,
+            )
+        )
+    if old_host != new_host:
+        findings.append(
+            diff_finding(
+                rule_id="source-domain-changed",
+                severity=Severity.HIGH,
+                message=f"Source domain changed from {old_host} to {new_host}",
+                hint="A changed source host can indicate a meaningful upstream or supply-chain change.",
+                location=new_url,
+                old_value=old_url.value,
+                new_value=new_url.value,
+            )
+        )
+
+
+def _unpinned_vcs_findings(removed: list[ArrayValue], added: list[ArrayValue]) -> list[Finding]:
+    """Report VCS sources whose repository was pinned to a commit, tag or revision and no longer is."""
+    pinned: dict[tuple[object, ...], tuple[ArrayValue, str]] = {}
+    previous: set[tuple[object, ...]] = set()
+    for value in removed:
+        ref = _vcs_ref(value)
+        if ref is None:
+            continue
+        repository, fragment = ref
+        group = (value.filename, array_suffix(value.name), repository)
+        previous.add((*group, fragment))
+        if _is_pinned_ref(fragment):
+            pinned.setdefault(group, (value, fragment))
+
+    findings: list[Finding] = []
+    for value in added:
+        ref = _vcs_ref(value)
+        if ref is None or _is_pinned_ref(ref[1]):
+            continue
+        repository, fragment = ref
+        group = (value.filename, array_suffix(value.name), repository)
+        old = pinned.get(group)
+        if old is None or (*group, fragment) in previous:
+            continue
+        old_value, old_ref = old
+        findings.append(
+            diff_finding(
+                rule_id="vcs-ref-unpinned",
+                severity=Severity.MEDIUM,
+                message=f"VCS source ref changed from {old_ref} to {fragment or 'the default branch'}",
+                hint="A branch ref can change the fetched code without a PKGBUILD update and should be reviewed.",
+                location=value,
+                old_value=old_value.value,
+                new_value=value.value,
+            )
+        )
+    return findings
+
+
+def _vcs_ref(value: ArrayValue) -> tuple[tuple[str, str], str] | None:
+    """Split a VCS source into its repository key and its ref fragment, without ``?signed``."""
+    if not is_source_name(value.name):
+        return None
+    source = source_without_alias(value.value)
+    if not is_vcs_source(source) and parse_url(source).scheme not in VCS_URL_SCHEMES:
+        return None
+    repository, _, fragment = source.partition("#")
+    key = _repository_key(repository)
+    if key is None:
+        return None
+    return key, fragment.partition("?")[0]
+
+
+def _is_pinned_ref(ref: str) -> bool:
+    return ref.partition("=")[0].lower() in PINNED_VCS_REFS
 
 
 def _append_url_change_findings(
@@ -101,8 +246,8 @@ def _append_url_change_findings(
     old_url: ArrayValue,
     new_url: ArrayValue,
 ) -> None:
-    old_parsed = urlparse(source_without_alias(old_url.value))
-    new_parsed = urlparse(source_without_alias(new_url.value))
+    old_parsed = parse_url(source_without_alias(old_url.value))
+    new_parsed = parse_url(source_without_alias(new_url.value))
     old_domain = old_parsed.netloc.lower()
     new_domain = new_parsed.netloc.lower()
     if old_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() == "http":
@@ -164,20 +309,27 @@ def dedupe_srcinfo_source_findings(
         finding.filename for finding in [*existing, *srcinfo_findings]
     )
     pkgbuild_url_changes = {
-        (units[finding.filename], finding.rule_id, _domain_scheme_key(finding))
+        (units[finding.filename], finding.rule_id, _srcinfo_dedupe_key(finding))
         for finding in existing
         if finding.rule_id in SRCINFO_URL_RULE_IDS and is_pkgbuild(finding.filename)
     }
     return [
         finding
         for finding in srcinfo_findings
-        if (units[finding.filename], finding.rule_id, _domain_scheme_key(finding)) not in pkgbuild_url_changes
+        if (units[finding.filename], finding.rule_id, _srcinfo_dedupe_key(finding)) not in pkgbuild_url_changes
     ]
 
 
+def _srcinfo_dedupe_key(finding: Finding) -> tuple[object, ...]:
+    if finding.rule_id == "vcs-ref-unpinned":
+        repository = source_without_alias(finding.new_value or "").partition("#")[0]
+        return ("repository", _repository_key(repository))
+    return _domain_scheme_key(finding)
+
+
 def _domain_scheme_key(finding: Finding) -> tuple[str, str]:
-    old_parsed = urlparse(source_without_alias(finding.old_value or ""))
-    new_parsed = urlparse(source_without_alias(finding.new_value or ""))
+    old_parsed = parse_url(source_without_alias(finding.old_value or ""))
+    new_parsed = parse_url(source_without_alias(finding.new_value or ""))
     return (
         f"{old_parsed.scheme.lower()}://{old_parsed.netloc.lower()}",
         f"{new_parsed.scheme.lower()}://{new_parsed.netloc.lower()}",

@@ -150,7 +150,9 @@ such as `\x1b`.
 
 Conservative regexes and lightweight context checks cover:
 
-- **Sources:** new URLs, domain changes, and HTTPS-to-HTTP downgrades, including
+- **Sources:** new URLs, domain changes, HTTPS downgrades to unencrypted
+  transports, and VCS sources that stop naming a commit, tag, or revision, for
+  any scheme with a host (`https://`, `git+https://`, `ftp://`, …), including
   changes visible only in `.SRCINFO` (for example, behind a `PKGBUILD` variable).
 - **Checksums:** skipped verification, removed arrays, weaker algorithms, and
   source/checksum count mismatches, with source context for VCS cases.
