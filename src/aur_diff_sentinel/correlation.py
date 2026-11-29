@@ -151,6 +151,7 @@ DEPENDENCY_RISK_SIGNALS = frozenset({
     "install-script-added",
     "pacman-hook-added",
     "source-domain-changed",
+    "source-owner-changed",
     "checksum-skip-added",
     "checksum-array-removed",
     "checksum-algorithm-weakened",

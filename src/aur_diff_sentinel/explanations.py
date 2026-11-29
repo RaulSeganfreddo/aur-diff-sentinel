@@ -130,6 +130,12 @@ EXPLANATIONS: dict[str, Explanation] = {
         inspect="Verify that the new domain is expected, official, and consistent with upstream release notes.",
         summary="source domain changed",
     ),
+    "source-owner-changed": Explanation(
+        what="A source on a known code forge moved to another account or organization on the same forge.",
+        why="Anyone can publish a fork under their own account, so the fetched code may no longer come from upstream.",
+        inspect="Verify that the new owner is the official upstream, for example after a documented repository transfer.",
+        summary="source owner changed",
+    ),
     "vcs-ref-unpinned": Explanation(
         what="A VCS source that named a commit, tag, or revision now names a branch or no ref.",
         why="A branch is resolved when the package is built, so the fetched code can change without a PKGBUILD update.",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Callable
+from urllib.parse import unquote
 from aur_diff_sentinel.correlation import review_units
 from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
@@ -31,7 +32,32 @@ from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 
 SRCINFO_SOURCE_RE = re.compile(r"^\s*(source(?:_[a-z0-9_]+)?)\s*=\s*(\S+)")
-SRCINFO_URL_RULE_IDS = frozenset({"source-domain-changed", "https-to-http-downgrade", "vcs-ref-unpinned"})
+SRCINFO_URL_RULE_IDS = frozenset({
+    "source-domain-changed",
+    "https-to-http-downgrade",
+    "vcs-ref-unpinned",
+    "source-owner-changed",
+})
+FORGE_HOSTS = frozenset({
+    "github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+    "gitlab.com",
+    "codeberg.org",
+    "bitbucket.org",
+    "gitea.com",
+    "git.sr.ht",
+    "gitlab.gnome.org",
+    "gitlab.freedesktop.org",
+    "invent.kde.org",
+    "salsa.debian.org",
+    "gitlab.archlinux.org",
+    "raw.github.com",
+    "gist.github.com",
+    "gist.githubusercontent.com",
+    "api.github.com",
+})
+FORGE_OWNER_AFTER = {"api.github.com": "repos"}
 UNENCRYPTED_SOURCE_SCHEMES = frozenset({"http", "ftp", "git", "svn", "bzr", "rsync"})
 VCS_URL_SCHEMES = frozenset({"git", "svn", "bzr"})
 PINNED_VCS_REFS = frozenset({"commit", "tag", "revision"})
@@ -182,6 +208,66 @@ def _append_host_change_findings(
                 new_value=new_url.value,
             )
         )
+        return
+    owner_change = _owner_change(old_url.value, new_url.value)
+    if owner_change is not None:
+        host, old_owner, new_owner = owner_change
+        findings.append(
+            diff_finding(
+                rule_id="source-owner-changed",
+                severity=Severity.HIGH,
+                message=f"Source owner on {host} changed from {old_owner} to {new_owner}",
+                hint="Another account on the same forge can publish unrelated code and should be reviewed.",
+                location=new_url,
+                old_value=old_url.value,
+                new_value=new_url.value,
+            )
+        )
+
+
+def _owner_change(old_source: str, new_source: str) -> tuple[str, str, str] | None:
+    """Return ``(forge, old owner, new owner)`` when a forge source moves to another account."""
+    old_parsed = parse_url(source_without_alias(old_source))
+    new_parsed = parse_url(source_without_alias(new_source))
+    host = _netloc_host(old_parsed.netloc)
+    if host != _netloc_host(new_parsed.netloc):
+        return None
+    forge = _forge_host(host)
+    if forge not in FORGE_HOSTS:
+        return None
+    old_owners = _path_owners(forge, old_parsed.path)
+    moved = [owner for owner in _path_owners(forge, new_parsed.path) if owner not in old_owners]
+    if not moved:
+        return None
+    return forge, old_owners[0] or "no owner", moved[0] or "no owner"
+
+
+def _forge_host(host: str) -> str:
+    """Spell a host as the forge list does: no userinfo, port, trailing dot, ``www.`` or percent-encoding."""
+    host = unquote(host.rpartition("@")[2]).lower()
+    return re.sub(r":[0-9]*$", "", host).rstrip(".").removeprefix("www.")
+
+
+def _path_owners(forge: str, path: str) -> list[str]:
+    """Return the owner segment of a forge path, read with and without percent-decoding before dot segments.
+
+    A path without an owner yields ``""``, so moving to or from an owner-less URL is a change too.
+    """
+    owners: list[str] = []
+    for decode_first in (True, False):
+        segments: list[str] = []
+        for segment in (unquote(path) if decode_first else path).split("/"):
+            if segment == "..":
+                if segments:
+                    segments.pop()
+            elif segment not in {"", "."}:
+                segments.append(segment if decode_first else unquote(segment))
+        if forge in FORGE_OWNER_AFTER and segments[:1] and segments[0].lower() == FORGE_OWNER_AFTER[forge]:
+            segments = segments[1:]
+        owner = segments[0].lower() if segments else ""
+        if owner not in owners:
+            owners.append(owner)
+    return owners
 
 
 def _unpinned_vcs_findings(removed: list[ArrayValue], added: list[ArrayValue]) -> list[Finding]:
@@ -324,6 +410,10 @@ def _srcinfo_dedupe_key(finding: Finding) -> tuple[object, ...]:
     if finding.rule_id == "vcs-ref-unpinned":
         repository = source_without_alias(finding.new_value or "").partition("#")[0]
         return ("repository", _repository_key(repository))
+    if finding.rule_id == "source-owner-changed":
+        owner_change = _owner_change(finding.old_value or "", finding.new_value or "")
+        if owner_change is not None:
+            return ("owner", owner_change)
     return _domain_scheme_key(finding)
 
 

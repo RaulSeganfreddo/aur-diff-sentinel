@@ -1307,11 +1307,12 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         skips = self.array_findings(result, "checksum-skip-added")
         self.assertEqual([(f.filename, f.line_number, f.old_value) for f in skips], [("PKGBUILD", 40, f"{6:064x}")])
 
-    def test_vcs_domain_change_and_unpinning_in_long_arrays_are_reported(self) -> None:
+    def test_vcs_domain_owner_and_ref_changes_in_long_arrays_are_reported(self) -> None:
         old_git = "'git+https://github.com/alice/tool.git#tag=v1'"
         cases = {
             "source-domain-changed": ("'git+https://evil.example/tool.git#tag=v1'", Severity.HIGH),
             "vcs-ref-unpinned": ("'git+https://github.com/alice/tool.git#branch=main'", Severity.MEDIUM),
+            "source-owner-changed": ("'git+https://github.com/evil/tool.git#tag=v1'", Severity.HIGH),
         }
         for rule_id, (new_git, severity) in cases.items():
             with self.subTest(rule_id=rule_id):
