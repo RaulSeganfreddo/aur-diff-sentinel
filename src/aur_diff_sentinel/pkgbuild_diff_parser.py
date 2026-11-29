@@ -142,14 +142,15 @@ def dependency_values_by_name(arrays: tuple[ParsedArray, ...]) -> dict[str, list
     return dependencies
 
 
-def dependency_group_for(
-    dependency: str,
+def dependency_groups_by_name(
     dependencies: dict[str, list[ArrayValue]],
-) -> str | None:
+) -> dict[str, str]:
+    """Map each dependency name to the first group, in order, that lists it."""
+    groups: dict[str, str] = {}
     for group, values in dependencies.items():
-        if any(dependency_name(value.value) == dependency for value in values):
-            return group
-    return None
+        for value in values:
+            groups.setdefault(dependency_name(value.value), group)
+    return groups
 
 
 def paired_array_value(

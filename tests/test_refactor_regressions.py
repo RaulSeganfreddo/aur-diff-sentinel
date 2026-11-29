@@ -185,6 +185,23 @@ class RefactorRegressionTests(unittest.TestCase):
         moved_finding = next(finding for finding in scan_diff_text(moved) if finding.rule_id == "dependency-moved")
         self.assertEqual(moved_finding.change_type, "added")
 
+    def test_dependency_moved_reports_first_old_group_listing_the_name(self) -> None:
+        moved = _diff_section(
+            "-makedepends=(foo)",
+            "+makedepends=()",
+            " checkdepends=('foo>=1')",
+            "-depends=(bar)",
+            "+depends=(bar foo)",
+            hunk="@@ -1,3 +1,3 @@",
+        )
+        findings = [finding for finding in scan_diff_text(moved) if finding.rule_id == "dependency-moved"]
+
+        self.assertEqual(
+            [(finding.old_value, finding.new_value) for finding in findings],
+            [("makedepends", "depends")],
+        )
+        self.assertNotIn("dependency-added", {finding.rule_id for finding in scan_diff_text(moved)})
+
     def test_pkgbuild_state_is_isolated_in_aggregated_diffs(self) -> None:
         removal = _diff_section(
             "-sha256sums=('abc')",

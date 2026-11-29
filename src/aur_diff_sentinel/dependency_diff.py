@@ -8,7 +8,7 @@ from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.pkgbuild_diff_parser import (
     DiffArrays,
-    dependency_group_for,
+    dependency_groups_by_name,
     dependency_values_by_name,
 )
 from aur_diff_sentinel.pkgbuild_syntax import (
@@ -81,17 +81,16 @@ def find_dependency_changes(
     is_aur_package: Callable[[str], bool] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    old_dependencies = dependency_values_by_name(arrays.old_state)
+    old_groups = dependency_groups_by_name(dependency_values_by_name(arrays.old_state))
     new_dependencies = dependency_values_by_name(arrays.new_state)
-    old_all = {dependency_name(value.value) for values in old_dependencies.values() for value in values}
     new_all = {dependency_name(value.value) for values in new_dependencies.values() for value in values}
 
     for value in arrays.added_values:
         if not is_dependency_name(value.name) or not value.value:
             continue
         name = dependency_name(value.value)
-        if name in old_all:
-            old_group = dependency_group_for(name, old_dependencies)
+        if name in old_groups:
+            old_group = old_groups[name]
             new_group = dependency_group(value.name)
             if old_group != new_group:
                 findings.append(
