@@ -2,33 +2,56 @@
 
 A small CLI for reviewing AUR `PKGBUILD` files, metadata diffs, and pending updates.
 
-AUR diffs can be long and easy to skim past. aur-diff-sentinel highlights
-security-relevant patterns and changes so you can focus your manual review.
-It does **not** decide whether a package is safe or malicious.
+> [!IMPORTANT]
+> aur-diff-sentinel is a triage aid, not a malware detector. It does **not**
+> decide whether a package is safe or malicious. No findings means only that no
+> configured patterns were detected in the available analysis. Manual review is
+> still required.
+
+## Why it exists
+
+Anyone can publish a `PKGBUILD` to the AUR, and every update can change what
+runs on your machine. AUR diffs can be long and easy to skim past.
+aur-diff-sentinel highlights security-relevant patterns and changes so you can
+focus your manual review: new or changed source URLs, weakened checksums,
+dynamic execution, writes to the live system, and dependency changes.
+
+It reads metadata only. It never installs, builds, updates, or executes packages.
 
 This is a personal, local-first tool used from source. It requires Python 3.14+.
 
-## Example output
+## Example
 
-Findings identify specific lines and reasons to inspect them:
+Reviewing a diff that moves a source to a different host over plain HTTP:
 
 ```text
+$ aur-diff-sentinel --diff tests/samples/source-change.diff
 HIGH
-- PKGBUILD:5 checksum-skip              Checksum verification skipped
-- PKGBUILD:9 network-in-build           Network activity inside build function
+- PKGBUILD:3 https-to-http-downgrade    Source URL changed from HTTPS to HTTP
+- PKGBUILD:3 source-domain-changed      Source domain changed from github.com to downloads.example.net
+- PKGBUILD:5 checksum-skip-added        Checksum SKIP added
 
 MEDIUM
-- PKGBUILD:6 install-script             Install script referenced
+- PKGBUILD:4 source-url-added           Source URL added
 
-Summary: HIGH 2, MEDIUM 1, LOW 0
+Summary: HIGH 3, MEDIUM 1, LOW 0
 Verdict: manual review strongly recommended.
 ```
 
-Use `--explain` for What, Why, and Inspect guidance, or `--verbose` for matched
-lines, rule hints, and available old/new values. Control characters from package
-content are always shown as visible escapes such as `\x1b`.
+Findings identify specific lines and reasons to inspect them. With `--explain`,
+each finding also says what was detected, why it matters, and what to inspect:
 
-## Install from source
+```text
+- PKGBUILD:5 checksum-skip-added        Checksum SKIP added
+
+  What:    A checksum SKIP was newly added where a real checksum existed before.
+  Why:     Newly skipping checksums weakens source verification compared to the previous version.
+  Inspect: Check whether the new SKIP corresponds to a VCS source or a newly added unverifiable download.
+```
+
+## Quick start
+
+### Install from source
 
 Use a Python 3.14+ interpreter for `python` below, and have Git installed.
 The AUR workflow also requires `paru` or `yay` and `pacman` on Arch Linux.
@@ -48,46 +71,46 @@ to obtain build tools. Keep the checkout in place for this editable install.
 In each new shell, activate its virtualenv or invoke the executable by its full
 path: `/absolute/path/to/aur-diff-sentinel/.venv/bin/aur-diff-sentinel`.
 
-## Review pending AUR updates
+### Try it on the bundled samples
 
-Start by discovering updates and reviewing their metadata:
-
-```bash
-aur-diff-sentinel updates
-```
-
-For more context, choose an optional report mode:
+From the checkout, scan the synthetic samples. They need no AUR helper and no
+network access:
 
 ```bash
-aur-diff-sentinel updates --explain
-aur-diff-sentinel updates --review-packet
+aur-diff-sentinel tests/samples/clean.PKGBUILD
+aur-diff-sentinel tests/samples/suspicious.PKGBUILD
+aur-diff-sentinel --diff --explain tests/samples/checksum-change.diff
 ```
 
-The review packet is deterministic Markdown on stdout for all pending updates.
-It includes versions, analysis status, findings, evidence, files identified by
-findings, and a manual-review checklist. It cannot be combined with `--verbose`
-or `--explain`. With no findings, it lists no rule-specific files or checklist;
-manual inspection is still needed.
+## Usage
 
-After reviewing the report, use your normal helper to review its diffs and
-decide whether to install the updates. For example, with `paru`:
+### Review pending AUR updates
 
-```bash
-paru -Syu
-```
+1. Discover updates and review their metadata:
 
-After a successful update, explicitly refresh the matching review baselines:
+   ```bash
+   aur-diff-sentinel updates
+   ```
 
-```bash
-aur-diff-sentinel baseline refresh
-aur-diff-sentinel baseline status
-```
+2. After reviewing the report, use your normal helper to review its diffs and
+   decide whether to install the updates. For example, with `paru`:
+
+   ```bash
+   paru -Syu
+   ```
+
+3. After a successful update, explicitly refresh the matching review baselines:
+
+   ```bash
+   aur-diff-sentinel baseline refresh
+   aur-diff-sentinel baseline status
+   ```
 
 The sentinel only queries the helper for discovery and fetches AUR metadata.
 It never installs, builds, updates, or executes packages. Use `--helper paru`
 or `--helper yay` on `updates` and `baseline refresh` to select a helper explicitly.
 
-## Scan local files and diffs
+### Scan local files and diffs
 
 ```bash
 aur-diff-sentinel PKGBUILD
@@ -100,6 +123,28 @@ Paths are relative to your current directory. Diff scans inspect added lines,
 use target filenames and line numbers when available, and compare supported
 metadata changes such as source URLs, checksums, and dependencies.
 Use `aur-diff-sentinel --help` or a command's `--help` for available options.
+
+### Report modes
+
+| Option | Adds |
+|---|---|
+| `--explain` | What, Why, and Inspect guidance for each finding. |
+| `--verbose` | Matched lines, rule hints, and available old/new values. |
+| `--review-packet` | On `updates`: a Markdown review packet on stdout. |
+
+```bash
+aur-diff-sentinel updates --explain
+aur-diff-sentinel updates --review-packet
+```
+
+The review packet is deterministic Markdown on stdout for all pending updates.
+It includes versions, analysis status, findings, evidence, files identified by
+findings, and a manual-review checklist. It cannot be combined with `--verbose`
+or `--explain`. With no findings, it lists no rule-specific files or checklist;
+manual inspection is still needed.
+
+Control characters from package content are always shown as visible escapes
+such as `\x1b`.
 
 ## What it looks for
 
@@ -118,7 +163,49 @@ Conservative regexes and lightweight context checks cover:
 - **Dependencies:** additions, removals, and group changes in `PKGBUILD` and
   `.SRCINFO`, including likely AUR dependencies when detectable.
 
-## Baselines and cache
+## What it is not
+
+- **Not a malware detector.** Findings point to material for manual review; they
+  never prove that a package is safe or malicious.
+- **Not a safety verdict.** No findings means only that no configured patterns
+  were detected in the available analysis. HIGH, MEDIUM, and LOW express review
+  attention, never a safety verdict.
+- **Not an inspector of upstream content.** Downloaded archives and upstream
+  binaries are not inspected, and a matching checksum does not establish that
+  their contents are trustworthy.
+- **Not a package manager.** It never installs, builds, updates, or executes
+  packages, and never runs code from the `PKGBUILD` files it reads.
+
+## Limits
+
+No findings means only that no configured patterns were detected in the available
+analysis. Manual review is still required.
+
+- The scanner uses regexes and lightweight context, not a full Bash parser;
+  it can produce false positives and miss subtle or obfuscated behavior.
+- Source, checksum, and dependency comparisons support limited metadata syntax.
+- Some shell constructs can be missed: a diff that changes only one line of a
+  multi-line (`\`) command, here-documents, and pipelines nested in a
+  substitution such as `x=$(curl … | bash)`.
+- In `--diff` mode, function context comes only from the lines inside each hunk;
+  `updates` uses the full candidate file.
+- In `--diff` mode, a value inside a long multi-line array whose opening line is
+  outside the hunk context is not compared; `updates` widens the context to whole
+  changed arrays, as far as the parser can delimit them (a `)` inside a comment
+  ends an array early).
+- Checksum entries are compared by position, so an entry inserted before an
+  existing `SKIP` reports that `SKIP` as added.
+- Every source URL of a changed array is compared, so inserting one entry also
+  reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
+  An override elsewhere could have left them ineffective in the baseline, which
+  the text alone cannot rule out.
+- `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
+- Downloaded archives and upstream binaries are not inspected. A matching checksum
+  does not establish that their contents are trustworthy.
+
+## Reference
+
+### Baselines and cache
 
 `updates` compares candidate metadata with a cached baseline and leaves existing
 baselines unchanged. On first use, it tries to reconstruct the installed version
@@ -187,7 +274,7 @@ For cache write or rollback errors, preserve the cache and inspect the reported
 paths before attempting repair. Deleting it loses your baseline snapshots.
 Prune removes entries for uninstalled packages; it does not repair active baselines.
 
-## Exit codes
+### Exit codes
 
 For local scans and `updates`:
 
@@ -203,33 +290,6 @@ left pending because its installed version does not match is not itself an error
 
 `baseline status` returns `0` for a generated report, including unknown or incomplete
 entries. Read the reported states; the exit code does not mean every baseline is current.
-
-## Limits
-
-No findings means only that no configured patterns were detected in the available
-analysis. Manual review is still required.
-
-- The scanner uses regexes and lightweight context, not a full Bash parser;
-  it can produce false positives and miss subtle or obfuscated behavior.
-- Source, checksum, and dependency comparisons support limited metadata syntax.
-- Some shell constructs can be missed: a diff that changes only one line of a
-  multi-line (`\`) command, here-documents, and pipelines nested in a
-  substitution such as `x=$(curl … | bash)`.
-- In `--diff` mode, function context comes only from the lines inside each hunk;
-  `updates` uses the full candidate file.
-- In `--diff` mode, a value inside a long multi-line array whose opening line is
-  outside the hunk context is not compared; `updates` widens the context to whole
-  changed arrays, as far as the parser can delimit them (a `)` inside a comment
-  ends an array early).
-- Checksum entries are compared by position, so an entry inserted before an
-  existing `SKIP` reports that `SKIP` as added.
-- Every source URL of a changed array is compared, so inserting one entry also
-  reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
-  An override elsewhere could have left them ineffective in the baseline, which
-  the text alone cannot rule out.
-- `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
-- Downloaded archives and upstream binaries are not inspected. A matching checksum
-  does not establish that their contents are trustworthy.
 
 ## Compatibility for 1.x
 
