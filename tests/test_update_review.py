@@ -1441,6 +1441,30 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         self.assertEqual([f.new_value for f in self.array_findings(result, "dependency-added")], ["bubblewrap"])
         self.assertEqual(self.array_findings(result, "dependency-moved"), [])
 
+    def test_optional_dependency_moved_into_depends_is_also_reported_as_added(self) -> None:
+        result = self.review(
+            self.pkgbuild("1.0", optdepends=self.inserted(self.OPTDEPENDS, 4, "'cargo: build plugins'")),
+            self.pkgbuild("1.1", depends=self.inserted(self.DEPENDS, 4, "'cargo'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        added = self.array_findings(result, "build-tool-dependency-added")
+        self.assertEqual([(f.filename, f.new_value, f.severity) for f in added], [("PKGBUILD", "cargo", Severity.MEDIUM)])
+        self.assertEqual(
+            [(f.old_value, f.new_value) for f in self.array_findings(result, "dependency-moved")],
+            [("optdepends", "depends")],
+        )
+
+    def test_optional_dependency_that_stays_optional_is_not_reported_as_added(self) -> None:
+        result = self.review(
+            self.pkgbuild("1.0", optdepends=self.inserted(self.OPTDEPENDS, 4, "'cargo: build plugins'")),
+            self.pkgbuild("1.1", optdepends=self.inserted(self.OPTDEPENDS, 4, "'cargo: build extra plugins'")),
+            srcinfo=self.SRCINFO,
+        )
+
+        self.assertEqual(self.array_findings(result, "build-tool-dependency-added"), [])
+        self.assertEqual(self.array_findings(result, "dependency-moved"), [])
+
     def test_insertion_before_an_existing_skip_reports_the_shifted_skip_by_position(self) -> None:
         sources = self.replaced(self.SOURCES, 4, "'local.patch'")
         sums = self.replaced(self.SUMS, 4, "'SKIP'")

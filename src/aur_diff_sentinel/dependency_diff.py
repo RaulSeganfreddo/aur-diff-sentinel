@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 
 from aur_diff_sentinel.correlation import review_units
@@ -21,6 +22,8 @@ from aur_diff_sentinel.pkgbuild_syntax import (
 from aur_diff_sentinel.provider import looks_like_aur_package_name
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
+
+OPTIONAL_GROUP = "optdepends"
 
 JS_TOOLING_DEPENDENCIES = {"bun", "npm", "nodejs", "yarn", "pnpm"}
 
@@ -81,7 +84,14 @@ def find_dependency_changes(
     is_aur_package: Callable[[str], bool] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    old_groups = dependency_groups_by_name(dependency_values_by_name(arrays.old_state))
+    old_dependencies = dependency_values_by_name(arrays.old_state)
+    old_groups = dependency_groups_by_name(old_dependencies)
+    old_required = {
+        dependency_name(value.value)
+        for group, values in old_dependencies.items()
+        if group != OPTIONAL_GROUP
+        for value in values
+    }
     new_dependencies = dependency_values_by_name(arrays.new_state)
     new_all = {dependency_name(value.value) for values in new_dependencies.values() for value in values}
 
@@ -104,6 +114,10 @@ def find_dependency_changes(
                         new_value=new_group,
                     )
                 )
+            # A name that was only optional is a new required dependency.
+            if new_group == OPTIONAL_GROUP or name in old_required:
+                continue
+            findings.append(_new_dependency_finding(value, is_aur_package, old_group=OPTIONAL_GROUP))
             continue
         findings.append(_new_dependency_finding(value, is_aur_package))
 
@@ -135,29 +149,36 @@ def find_srcinfo_dependency_changes(
 ) -> list[Finding]:
     added: list[ArrayValue] = []
     removed_names: dict[str | None, set[str]] = {}
+    # Names removed from, or left unchanged in, a required group of the file.
+    old_required: dict[str | None, set[str]] = {}
 
     for line in iter_diff_lines(text):
-        if line.change_type not in {"removed", "added"}:
-            continue
         value = srcinfo_dependency_value(
             line.content,
             line.filename,
             line.line_number,
-            sign="-" if line.change_type == "removed" else "+",
+            sign={"removed": "-", "added": "+"}.get(line.change_type, " "),
         )
         if value is None:
             continue
+        if line.change_type == "added":
+            added.append(value)
+            continue
         if line.change_type == "removed":
             removed_names.setdefault(value.filename, set()).add(dependency_name(value.value))
-        else:
-            added.append(value)
+        if dependency_group(value.name) != OPTIONAL_GROUP:
+            old_required.setdefault(value.filename, set()).add(dependency_name(value.value))
 
     findings: list[Finding] = []
     for value in added:
         name = dependency_name(value.value)
+        old_group = None
         if name in removed_names.get(value.filename, set()):
-            continue
-        findings.append(_new_dependency_finding(value, is_aur_package))
+            # A name removed from optdepends only and added to a required group is new.
+            if dependency_group(value.name) == OPTIONAL_GROUP or name in old_required.get(value.filename, set()):
+                continue
+            old_group = OPTIONAL_GROUP
+        findings.append(_new_dependency_finding(value, is_aur_package, old_group=old_group))
     return findings
 
 
@@ -184,22 +205,39 @@ def dedupe_srcinfo_dependency_findings(
     units = review_units(
         finding.filename for finding in [*existing, *srcinfo_findings]
     )
-    pkgbuild_dependency_values = {
-        (units[finding.filename], finding.new_value)
+    pkgbuild_added = [
+        finding
         for finding in existing
         if finding.rule_id in DEPENDENCY_ADDED_RULE_IDS
         and (finding.filename == "PKGBUILD" or bool(finding.filename and finding.filename.endswith("/PKGBUILD")))
-    }
-    return [
-        finding
-        for finding in srcinfo_findings
-        if (units[finding.filename], finding.new_value) not in pkgbuild_dependency_values
     ]
+    pkgbuild_dependency_values = {
+        (units[finding.filename], finding.new_value) for finding in pkgbuild_added if finding.old_value is None
+    }
+    # A formerly optional dependency covers one .SRCINFO finding of the same
+    # rule, group and name, so it never hides an unrelated .SRCINFO addition.
+    promoted = Counter(
+        (units[finding.filename], finding.rule_id, finding.severity, finding.message)
+        for finding in pkgbuild_added
+        if finding.old_value is not None
+    )
+    kept: list[Finding] = []
+    for finding in srcinfo_findings:
+        if (units[finding.filename], finding.new_value) in pkgbuild_dependency_values:
+            continue
+        key = (units[finding.filename], finding.rule_id, finding.severity, finding.message)
+        if promoted[key]:
+            promoted[key] -= 1
+            continue
+        kept.append(finding)
+    return kept
 
 
 def _new_dependency_finding(
     value: ArrayValue,
     is_aur_package: Callable[[str], bool] | None,
+    *,
+    old_group: str | None = None,
 ) -> Finding:
     name = dependency_name(value.value)
     rule_id, severity = _classify_new_dependency(name, is_aur_package=is_aur_package)
@@ -211,6 +249,6 @@ def _new_dependency_finding(
         message=f"{subject} added to {dependency_group(value.name)}: {name}",
         hint=hint,
         location=value,
-        old_value=None,
+        old_value=old_group,
         new_value=name,
     )

@@ -4,6 +4,7 @@ import unittest
 from collections.abc import Callable, Iterable
 
 from aur_diff_sentinel.models import Finding, Severity
+from aur_diff_sentinel.pkgbuild_syntax import dependency_group, dependency_name
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text, source_lines_from_diff, source_lines_from_text
 from tests.helpers import SAMPLES, rule_ids
 
@@ -1399,6 +1400,80 @@ class ScannerTests(unittest.TestCase):
         findings = scan_diff_text(generic_move)
         self.assert_diff_finding(generic_move, "dependency-moved", severity=Severity.LOW)
         self.assertNotIn("dependency-added", {finding.rule_id for finding in findings})
+
+    def test_dependency_moved_out_of_optdepends_is_also_reported_as_added(self) -> None:
+        cases = (
+            ("generic", "optdepends", "bar: extra", "depends", "dependency-added", Severity.LOW),
+            ("build-tool", "optdepends", "cargo: plugins", "makedepends", "build-tool-dependency-added", Severity.MEDIUM),
+            ("arch-suffix", "optdepends_x86_64", "bar-bin: x", "checkdepends", "aur-dependency-added", Severity.MEDIUM),
+            ("into-arch-suffix", "optdepends", "npm: x", "depends_aarch64", "javascript-tooling-dependency-added", Severity.MEDIUM),
+        )
+        for name, old_array, old_value, new_array, rule_id, severity in cases:
+            with self.subTest(name=name):
+                text = diff(
+                    f"-{old_array}=('{old_value}')",
+                    f"+{old_array}=()",
+                    f"-{new_array}=(foo)",
+                    f"+{new_array}=(foo '{dependency_name(old_value)}')",
+                    hunk="@@ -1,2 +1,2 @@",
+                )
+                added = self.assert_diff_finding(text, rule_id, severity=severity)
+                self.assertEqual((added.old_value, added.new_value), ("optdepends", dependency_name(old_value)))
+                moved = self.assert_diff_finding(text, "dependency-moved", severity=Severity.LOW)
+                self.assertEqual((moved.old_value, moved.new_value), ("optdepends", dependency_group(new_array)))
+
+    def test_dependency_that_stays_required_or_optional_is_not_reported_as_added(self) -> None:
+        cases = {
+            "optional-to-optional": ("-optdepends=('cargo: a')", "+optdepends_x86_64=('cargo: b')"),
+            "also-required-before": (
+                "-optdepends=('cargo: a')", "+optdepends=()", " makedepends=(cargo)", "-depends=(foo)", "+depends=(foo cargo)",
+            ),
+            "also-required-with-arch-suffix": (
+                "-optdepends=('cargo: a')", "+optdepends=()", " makedepends_x86_64=(cargo)", "-depends=(foo)", "+depends=(foo cargo)",
+            ),
+            "required-listed-after-optional": (
+                "-optdepends=('cargo: a')", "-makedepends=(cargo)", "+depends=(cargo)",
+            ),
+        }
+        for name, body in cases.items():
+            with self.subTest(name=name):
+                ids = {finding.rule_id for finding in scan_diff_text(diff(*body))}
+                self.assertNotIn("build-tool-dependency-added", ids)
+
+    def test_srcinfo_dependency_moved_out_of_optdepends_is_reported_as_added(self) -> None:
+        text = diff(" pkgbase = demo", "-\toptdepends = cargo: plugins", "+\tmakedepends = cargo", filename=".SRCINFO")
+        finding = self.assert_diff_finding(text, "build-tool-dependency-added", severity=Severity.MEDIUM)
+        self.assertEqual((finding.filename, finding.old_value, finding.new_value), (".SRCINFO", "optdepends", "cargo"))
+
+        pkgbuild = diff("-optdepends=('cargo: plugins')", "+makedepends=(cargo)")
+        findings = findings_with(scan_diff_text(lines(pkgbuild, text)), "build-tool-dependency-added")
+        self.assertEqual([finding.filename for finding in findings], ["PKGBUILD"])
+
+    def test_formerly_optional_dependency_does_not_hide_another_srcinfo_addition(self) -> None:
+        pkgbuild = diff("-optdepends=('zlib: compression')", "+depends=(zlib)")
+        srcinfo = diff(" pkgbase = demo", "+\toptdepends = zlib: compression", "+\tdepends = zlib", filename=".SRCINFO")
+
+        findings = findings_with(scan_diff_text(lines(pkgbuild, srcinfo)), "dependency-added")
+
+        self.assertCountEqual(
+            [(finding.filename, finding.message) for finding in findings],
+            [("PKGBUILD", "Dependency added to depends: zlib"), (".SRCINFO", "Dependency added to optdepends: zlib")],
+        )
+
+    def test_srcinfo_dependency_that_stays_required_or_optional_is_not_reported_as_added(self) -> None:
+        cases = {
+            "optional-description": ("-\toptdepends = cargo: a", "+\toptdepends = cargo: b"),
+            "required-version": ("-\tdepends = cargo>=1", "+\tdepends = cargo>=2"),
+            "required-to-optional": ("-\tmakedepends = cargo", "+\toptdepends = cargo: a"),
+            "required-and-optional-removed": (
+                "-\toptdepends = cargo: a", "-\tmakedepends = cargo", "+\tdepends = cargo",
+            ),
+            "required-in-context": (" \tmakedepends = cargo", "-\toptdepends = cargo: a", "+\tdepends = cargo"),
+        }
+        for name, body in cases.items():
+            with self.subTest(name=name):
+                text = diff(" pkgbase = demo", *body, filename=".SRCINFO")
+                self.assertEqual(findings_with(scan_diff_text(text), "build-tool-dependency-added"), [])
 
     def test_srcinfo_dependency_changes_and_deduplication(self) -> None:
         cases = (
