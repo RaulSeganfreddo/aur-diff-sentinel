@@ -218,6 +218,23 @@ class RefactorRegressionTests(unittest.TestCase):
         self.assertNotIn("source-url-added", {rule_id for _filename, rule_id in findings})
         self.assertEqual({filename for filename, _rule_id in findings}, {"PKGBUILD x"})
 
+    def test_backslash_in_single_quotes_does_not_swallow_the_checksum_array(self) -> None:
+        # Bash closes ``'...#x\'`` at the second quote, so ``sha256sums`` is its own
+        # array and its new SKIP is reported; the legacy reading, which keeps the
+        # quote open, still reports the checksum array as removed. Both are kept.
+        diff = _diff_section(
+            "-source=('https://good.example.org/a.tar.gz')",
+            "-sha256sums=('abc')",
+            "+source=('https://good.example.org/a.tar.gz#x\\')",
+            "+sha256sums=('SKIP')",
+            hunk="@@ -1,2 +1,2 @@",
+        )
+
+        self.assertEqual(
+            [(f.rule_id, f.severity, f.line_number) for f in scan_diff_text(diff) if f.rule_id.startswith("checksum-")],
+            [("checksum-array-removed", Severity.HIGH, 2), ("checksum-skip-added", Severity.HIGH, 2)],
+        )
+
     def test_dependency_moved_reports_first_old_group_listing_the_name(self) -> None:
         moved = _diff_section(
             "-makedepends=(foo)",

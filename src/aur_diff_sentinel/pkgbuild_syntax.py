@@ -4,7 +4,8 @@ import re
 import shlex
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, replace
-from typing import TypeVar
+from enum import Enum
+from typing import NamedTuple, TypeVar
 from urllib.parse import urlparse
 
 
@@ -27,6 +28,37 @@ CHECKSUM_ARRAY_RE = re.compile(
     re.IGNORECASE,
 )
 QUOTED_VALUE_RE = re.compile(r"""(['"])(.*?)\1""")
+
+
+class LineState(NamedTuple):
+    """How a line of an array starts: inside a quote, and at the start of a word."""
+
+    quote: str | None = None
+    word_start: bool = True
+
+
+LINE_START = LineState()
+
+
+class ArrayReader(Enum):
+    """How the extent of an array assignment is read.
+
+    The array rules cannot see shell state outside arrays, so no single reading
+    is safe against a PKGBUILD written to desynchronise it. Callers that need
+    every finding run both readers and union the results.
+
+    ``LEGACY`` reads each line on its own: quotes never continue onto the next
+    line, a backslash escapes everywhere and ``#`` is an ordinary character.
+    ``BASH`` follows Bash (see ``scan_array_line``). ``LEGACY`` is the default.
+    """
+
+    LEGACY = "legacy"
+    BASH = "bash"
+
+
+ARRAY_READERS = (ArrayReader.LEGACY, ArrayReader.BASH)
+# Unquoted characters after which a ``#`` starts a word, and so a comment.
+_WORD_BREAKS = frozenset(" \t|&;(<>")
 VCS_PREFIXES = ("git+", "hg+", "svn+", "bzr+")
 ArrayKey = TypeVar("ArrayKey", bound=Hashable)
 
@@ -74,14 +106,18 @@ class _ArrayBlock:
     filename: str | None
     line_number: int
     line_content: str
-    lines: list[tuple[int, str]]
+    # (line number, content, state the line starts in)
+    lines: list[tuple[int, str, LineState]]
     sign: str
     changed: bool
+    next_state: LineState = LINE_START
+    reader: ArrayReader = ArrayReader.LEGACY
 
 
 class ArrayCollector:
-    def __init__(self, *, sign: str = "") -> None:
+    def __init__(self, *, sign: str = "", reader: ArrayReader = ArrayReader.LEGACY) -> None:
         self.sign = sign
+        self.reader = reader
         self.active: _ArrayBlock | None = None
 
     def reset(self) -> None:
@@ -96,9 +132,11 @@ class ArrayCollector:
         changed: bool,
     ) -> ParsedArray | None:
         if self.active is not None:
-            self.active.lines.append((line_number, content))
+            state = self.active.next_state
+            self.active.lines.append((line_number, content, state))
             self.active.changed |= changed
-            if unquoted_closing_paren_index(content) is not None:
+            closing, self.active.next_state = _scan_line(content, state, self.reader)
+            if closing is not None:
                 return self._finish()
             return None
 
@@ -111,12 +149,14 @@ class ArrayCollector:
             filename=filename,
             line_number=line_number,
             line_content=content,
-            lines=[(line_number, content)],
+            lines=[(line_number, content, LINE_START)],
             sign=self.sign,
             changed=changed,
+            reader=self.reader,
         )
         rest = match.group(3)
-        if "(" in rest and unquoted_closing_paren_index(rest) is None:
+        closing, block.next_state = _scan_line(rest, LINE_START, self.reader)
+        if "(" in rest and closing is None:
             self.active = block
             return None
         return _parsed_array(block)
@@ -153,8 +193,13 @@ def physical_lines(text: str, *, keepends: bool = False) -> list[str]:
     return lines
 
 
-def collect_arrays_from_text(text: str, *, filename: str | None = None) -> list[ParsedArray]:
-    collector = ArrayCollector()
+def collect_arrays_from_text(
+    text: str,
+    *,
+    filename: str | None = None,
+    reader: ArrayReader = ArrayReader.LEGACY,
+) -> list[ParsedArray]:
+    collector = ArrayCollector(reader=reader)
     arrays: list[ParsedArray] = []
     for line_number, content in enumerate(physical_lines(text), start=1):
         array = collector.feed(
@@ -197,10 +242,12 @@ def merge_array_assignments(
 
 def _parsed_array(block: _ArrayBlock) -> ParsedArray:
     values: list[ArrayValue] = []
-    for line_number, content in block.lines:
+    for line_number, content, state in block.lines:
         assignment = ARRAY_START_RE.match(content)
         value_content = assignment.group(3) if assignment else content
-        value_text = array_value_text(value_content)
+        value_text = array_value_text(
+            value_content, state=LINE_START if assignment else state, reader=block.reader
+        )
         for token in split_array_values(value_text, quoted_fallback=True) if value_text else ():
             values.append(
                 ArrayValue(
@@ -336,17 +383,46 @@ def split_array_values(segment: str, *, quoted_fallback: bool = False) -> list[s
         return []
 
 
-def array_value_text(content: str) -> str:
-    content = content.strip()
+def array_value_text(
+    content: str,
+    *,
+    state: LineState = LINE_START,
+    reader: ArrayReader = ArrayReader.LEGACY,
+) -> str:
+    if reader is ArrayReader.LEGACY:
+        return _legacy_array_value_text(content)
+    stripped = content.lstrip()
+    if stripped != content and state.quote is None:
+        # Only a blank ends a word in Bash; other stripped whitespace is text.
+        state = LineState(None, content[len(content) - len(stripped) - 1] in " \t")
+    content = stripped.rstrip()
     if content.startswith("("):
         content = content[1:]
-    closing_paren_index = unquoted_closing_paren_index(content)
+        if state.quote is None:
+            state = LINE_START
+    closing_paren_index = scan_array_line(content, state=state)[0]
     if closing_paren_index is not None:
         content = content[:closing_paren_index]
     return content.strip()
 
 
-def unquoted_closing_paren_index(content: str) -> int | None:
+def _scan_line(content: str, state: LineState, reader: ArrayReader) -> tuple[int | None, LineState]:
+    if reader is ArrayReader.LEGACY:
+        return _legacy_closing_paren_index(content), LINE_START
+    return scan_array_line(content, state=state)
+
+
+def _legacy_array_value_text(content: str) -> str:
+    content = content.strip()
+    if content.startswith("("):
+        content = content[1:]
+    closing_paren_index = _legacy_closing_paren_index(content)
+    if closing_paren_index is not None:
+        content = content[:closing_paren_index]
+    return content.strip()
+
+
+def _legacy_closing_paren_index(content: str) -> int | None:
     quote: str | None = None
     escape = False
     for index, char in enumerate(content):
@@ -366,3 +442,53 @@ def unquoted_closing_paren_index(content: str) -> int | None:
         if char == ")":
             return index
     return None
+
+
+def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int | None, LineState]:
+    """Read one line of an array as Bash does and find where the array closes.
+
+    Returns the index of the first ``)`` outside quotes and comments (``None``
+    if the array stays open) and the state the next line starts in. ``state``
+    is the state ``content`` itself starts in.
+
+    A backslash protects the next character outside quotes and inside double
+    quotes, but is literal inside single quotes, so ``'x\\'`` is closed. Quotes
+    left open continue on the next line. An unquoted ``#`` opens a comment only
+    at the start of a word: ``foo#bar``, ``$#`` and ``${#a[@]}`` stay words. A
+    trailing backslash joins the next line to the current word, so a ``#``
+    there does not open a comment.
+    """
+    quote, word_start = state
+    escape = False
+    for index, char in enumerate(content):
+        if escape:
+            escape = False
+            word_start = False
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = None
+            continue
+        if char == "\\":
+            if quote is None and index == len(content) - 1:
+                return None, LineState(None, word_start)
+            escape = True
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            word_start = False
+            continue
+        if char == ")":
+            return index, LINE_START
+        if char in _WORD_BREAKS:
+            word_start = True
+            continue
+        if char == "#" and word_start:
+            return None, LINE_START
+        word_start = False
+    # The newline ends the word unless it is quoted.
+    return None, LineState(quote, quote is None)

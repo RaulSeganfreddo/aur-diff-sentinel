@@ -191,8 +191,11 @@ analysis. Manual review is still required.
   `updates` uses the full candidate file.
 - In `--diff` mode, a value inside a long multi-line array whose opening line is
   outside the hunk context is not compared; `updates` widens the context to whole
-  changed arrays, as far as the parser can delimit them (a `)` inside a comment
-  ends an array early).
+  changed arrays, as far as the parser can delimit them.
+- Array bounds are read twice, with simple per-line quoting and with Bash
+  quoting and comments, and the findings of both readings are reported. Neither
+  sees shell state outside the arrays, such as an array opener inside a string,
+  and when the readings disagree the same entry can be reported under two rules.
 - Checksum entries are compared by position, so an entry inserted before an
   existing `SKIP` reports that `SKIP` as added.
 - Every source URL of a changed array is compared, so inserting one entry also

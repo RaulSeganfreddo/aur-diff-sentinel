@@ -105,6 +105,28 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(scan_text('# eval "$flags"\n# curl https://example.com/file | bash'), [])
         self.assertNotIn("network-in-build", rule_ids('source=("https://example.com/file.tar.gz")'))
 
+    def test_skipped_checksum_is_reported_when_only_the_bash_reader_sees_it(self) -> None:
+        # Bash closes ``'x\\'``, so ``sha256sums`` is an array of its own; the legacy
+        # reader keeps the quote open and reads the line as part of ``depends``.
+        text = lines("source=('https://example.org/a.tar.gz')", "depends=('x\\')", "sha256sums=('SKIP')")
+
+        self.assertEqual(
+            [(f.rule_id, f.severity, f.line_number) for f in scan_text(text) if f.rule_id == "checksum-skip"],
+            [("checksum-skip", Severity.HIGH, 3)],
+        )
+
+    def test_skipped_checksum_is_reported_once_for_an_ordinary_pkgbuild(self) -> None:
+        text = lines(
+            "source=('https://example.org/a.tar.gz' 'b.patch')",
+            "sha256sums=('SKIP' 'SKIP')",
+            "md5sums=('abc')",
+        )
+
+        self.assertEqual(
+            [(f.rule_id, f.line_number) for f in scan_text(text) if f.rule_id == "checksum-skip"],
+            [("checksum-skip", 2), ("checksum-skip", 2)],
+        )
+
     def test_curl_pipe_shell_survives_control_character_line_splitting(self) -> None:
         # str.splitlines() (unlike bash) treats these as line breaks; a scanner that used it
         # would see "curl ..." and "| bash" as two unrelated lines and miss the pipeline.

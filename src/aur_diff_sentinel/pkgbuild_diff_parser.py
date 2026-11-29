@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayCollector,
+    ArrayReader,
     ArrayValue,
     ParsedArray,
     array_suffix,
@@ -51,10 +52,10 @@ class DiffArrays:
         )
 
 
-def collect_diff_arrays(text: str) -> DiffArrays:
+def collect_diff_arrays(text: str, *, reader: ArrayReader = ArrayReader.LEGACY) -> DiffArrays:
     changed: dict[str, list[ParsedArray]] = {"-": [], "+": []}
     states: dict[str, list[ParsedArray]] = {"-": [], "+": []}
-    collectors = {"-": ArrayCollector(sign="-"), "+": ArrayCollector(sign="+")}
+    collectors = {"-": ArrayCollector(sign="-", reader=reader), "+": ArrayCollector(sign="+", reader=reader)}
     current_hunk: int | None = None
 
     for line in iter_diff_lines(text):

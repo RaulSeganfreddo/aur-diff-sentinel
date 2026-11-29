@@ -109,3 +109,36 @@ class Finding:
             source.function_name,
             source.execution_context,
         )
+
+
+def merge_array_findings(preferred: list[Finding], other: list[Finding]) -> list[Finding]:
+    """Union two sets of array findings without reporting the same thing twice.
+
+    Findings of one rule about one value at one location are matched up in
+    order of severity: each pair is reported once, with the ``preferred``
+    wording unless the other view rates it more severely, and unpaired findings
+    from either view are kept.
+    """
+    severities = list(Severity)  # most severe first
+
+    def grouped(findings: list[Finding]) -> dict[tuple[object, ...], list[Finding]]:
+        groups: dict[tuple[object, ...], list[Finding]] = {}
+        for finding in findings:
+            key = (
+                finding.rule_id, finding.filename, finding.line_number,
+                finding.change_type, finding.new_value if finding.new_value is not None else finding.old_value,
+            )
+            groups.setdefault(key, []).append(finding)
+        for group in groups.values():
+            group.sort(key=lambda finding: severities.index(finding.severity))
+        return groups
+
+    merged = grouped(preferred)
+    for key, others in grouped(other).items():
+        group = merged.setdefault(key, [])
+        for index, finding in enumerate(others):
+            if index >= len(group):
+                group.append(finding)
+            elif severities.index(finding.severity) < severities.index(group[index].severity):
+                group[index] = finding
+    return [finding for group in merged.values() for finding in group]

@@ -7,6 +7,7 @@ from aur_diff_sentinel.correlation import sequence_findings, with_composite_find
 from aur_diff_sentinel.diff_analysis import analyze_source_diff
 from aur_diff_sentinel.models import Finding, Rule, SourceLine
 from aur_diff_sentinel.pkgbuild_analysis import analyze_pkgbuild_checksums
+from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
 from aur_diff_sentinel.rules import RULES
 from aur_diff_sentinel.shell_analysis import strip_unquoted_comment
 from aur_diff_sentinel.source_lines import (
@@ -178,7 +179,7 @@ def scan_diff_text(
     is_aur_package: Callable[[str], bool] | None = None,
     include_contextual: bool | None = None,
     new_texts: Mapping[str, str] | None = None,
-    array_diff_text: str | None = None,
+    array_diff_texts: Mapping[ArrayReader, str] | None = None,
 ) -> list[Finding]:
     include_contextual = rules is RULES if include_contextual is None else include_contextual
     lines = source_lines_from_diff(text, filename=filename, scriptlet_files=scriptlet_files)
@@ -202,7 +203,7 @@ def scan_diff_text(
                 [*line_findings, *sequence_findings(full_file_lines)]
             )
     diff_findings = analyze_source_diff(
-        text, is_aur_package=is_aur_package, array_text=array_diff_text
+        text, is_aur_package=is_aur_package, array_texts=array_diff_texts
     )
     contextual_skip_locations = {
         (finding.filename, finding.line_number)

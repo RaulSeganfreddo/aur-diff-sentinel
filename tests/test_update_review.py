@@ -1885,8 +1885,10 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
         self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 4, None, "https://b.org/y.zip")])
 
     def test_override_hidden_from_the_array_parser_does_not_hide_urls(self) -> None:
-        # The parser reads ``'x\'`` as an open string, so the override is
-        # swallowed by ``depends``; the URLs of the changed array are still compared.
+        # Bash reads ``'x\'`` as a closed string, so the baseline override is
+        # effective and its removal is a domain change. The legacy reader keeps
+        # the quote open and swallows the override into ``depends``, which still
+        # reports the added URL. Both readings' findings are kept.
         old = "source=(\n  'https://evil.example/A.tar.gz'\n)\ndepends=('x\\')\nsource=('https://good.example/B.tar.gz')\n"
         new = "source=(\n  'https://evil.example/A.tar.gz'\n  'local.patch'\n)\ndepends=('x\\')\n"
 
@@ -1894,8 +1896,37 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(
                     [finding for finding in findings if finding[0].startswith("source-")],
-                    [("source-url-added", "MEDIUM", 2, None, "https://evil.example/A.tar.gz")],
+                    [
+                        ("source-domain-changed", "HIGH", 2, "https://good.example/B.tar.gz", "https://evil.example/A.tar.gz"),
+                        ("source-url-added", "MEDIUM", 2, None, "https://evil.example/A.tar.gz"),
+                    ],
                 )
+
+    def test_array_opener_inside_a_string_does_not_hide_a_domain_change(self) -> None:
+        # The ``md5sums_n=(`` inside the string desynchronises the Bash reader
+        # (the comment hides the ``)`` and the array swallows ``source``), but
+        # not the legacy one, which reports the domain change.
+        old = "source=('https://good.example.org/a.tar.gz')\n"
+        new = "_doc=\"\nmd5sums_n=( note\n# )\"\nsource=('https://evil.example.net/a.tar.gz')\n"
+
+        self.assert_both_modes(old, new, [(
+            "source-domain-changed", "HIGH", 4,
+            "https://good.example.org/a.tar.gz", "https://evil.example.net/a.tar.gz",
+        )])
+
+    def test_parenthesis_in_a_comment_does_not_end_the_array_early(self) -> None:
+        old = "source=(\n  'https://good.example.org/a.tar.gz'\n)\n"
+        new = "source=(\n  'https://good.example.org/a.tar.gz'  # mirror (see notes)\n  'https://evil.example.net/b.tar.gz'\n)\n"
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 3, None, "https://evil.example.net/b.tar.gz")])
+
+    def test_hash_inside_a_word_does_not_swallow_the_next_array(self) -> None:
+        old = "depends=(foo#bar)\nsource=('https://good.example.org/a.tar.gz')\n"
+        new = "depends=(foo#bar)\nsource=('https://evil.example.net/a.tar.gz')\n"
+
+        self.assert_both_modes(old, new, [
+            ("source-domain-changed", "HIGH", 2, "https://good.example.org/a.tar.gz", "https://evil.example.net/a.tar.gz"),
+        ])
 
     def test_override_outside_the_hunks_does_not_hide_urls(self) -> None:
         pad = ["# pad%d" % n for n in range(40)]

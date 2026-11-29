@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from aur_diff_sentinel.models import Finding, Severity
+from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
 from aur_diff_sentinel.pkgbuild_syntax import (
+    ARRAY_READERS,
+    ArrayReader,
     collect_arrays_from_text,
     is_checksum_name,
     is_source_name,
@@ -11,8 +13,22 @@ from aur_diff_sentinel.pkgbuild_syntax import (
 
 
 def analyze_pkgbuild_checksums(text: str, *, filename: str | None = None) -> list[Finding]:
+    """Report skipped checksums, reading array extents with every array reader.
+
+    A PKGBUILD can desynchronise any single reading of where arrays end, so the
+    findings of all readers are united, without duplicates.
+    """
+    findings: list[Finding] | None = None
+    for reader in ARRAY_READERS:
+        reader_findings = _checksum_skips(text, filename, reader)
+        # The first reader's findings are kept as they are, order included.
+        findings = reader_findings if findings is None else merge_array_findings(findings, reader_findings)
+    return findings or []
+
+
+def _checksum_skips(text: str, filename: str | None, reader: ArrayReader) -> list[Finding]:
     arrays = merge_array_assignments(
-        collect_arrays_from_text(text, filename=filename),
+        collect_arrays_from_text(text, filename=filename, reader=reader),
         key=lambda array: (array.filename, array.name.lower()),
     ).values()
     sources = {

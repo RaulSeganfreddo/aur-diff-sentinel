@@ -4,7 +4,12 @@ from collections.abc import Mapping
 from difflib import SequenceMatcher
 from itertools import accumulate
 
-from aur_diff_sentinel.pkgbuild_syntax import collect_arrays_from_text, is_pkgbuild, physical_lines
+from aur_diff_sentinel.pkgbuild_syntax import (
+    ArrayReader,
+    collect_arrays_from_text,
+    is_pkgbuild,
+    physical_lines,
+)
 from aur_diff_sentinel.unified_diff import DiffFile, iter_diff_lines
 
 
@@ -17,6 +22,8 @@ def array_context_diff(
     diff_text: str,
     old_texts: Mapping[str, str],
     new_texts: Mapping[str, str],
+    *,
+    reader: ArrayReader = ArrayReader.LEGACY,
 ) -> tuple[str | None, list[str]]:
     """Rebuild the PKGBUILD part of ``diff_text`` with whole array assignments in context.
 
@@ -25,6 +32,8 @@ def array_context_diff(
     assignment. Here each PKGBUILD hunk is widened, on both the old and the new
     side, to cover every complete array assignment that contains a changed line
     (and only those, not the whole file or arrays that merely share its context). Line numbers stay real old/new file line numbers.
+
+    ``reader`` decides where each array assignment ends, so each reader needs its own view.
 
     ``old_texts`` and ``new_texts`` map diff file names to their full text. The
     result contains only PKGBUILD files and is meant for array analysis alone.
@@ -39,7 +48,7 @@ def array_context_diff(
         new_text = _text_for(file.new_filename, new_texts, "candidate", errors)
         if old_text is None or new_text is None:
             continue
-        sections.extend(_file_section(file, old_text, new_text))
+        sections.extend(_file_section(file, old_text, new_text, reader))
     if errors:
         return None, errors
     return ("\n".join(sections) if sections else None), []
@@ -61,14 +70,14 @@ def _text_for(
     return text
 
 
-def _file_section(file: DiffFile, old_text: str, new_text: str) -> list[str]:
+def _file_section(file: DiffFile, old_text: str, new_text: str, reader: ArrayReader) -> list[str]:
     old_lines = physical_lines(old_text, keepends=True)
     new_lines = physical_lines(new_text, keepends=True)
     # Same comparison as the cached diff (``unified_diff_dirs``), so changed lines agree.
     entries = _aligned_entries(old_lines, new_lines)
     hunks = _render_hunks(
         entries,
-        _shown_entries(entries, old_text, new_text),
+        _shown_entries(entries, old_text, new_text, reader),
     )
     if not hunks:
         return []
@@ -103,6 +112,7 @@ def _shown_entries(
     entries: list[Entry],
     old_text: str,
     new_text: str,
+    reader: ArrayReader,
 ) -> list[bool]:
     count = len(entries)
     window = [0] * (count + 1)
@@ -126,7 +136,7 @@ def _shown_entries(
     changed_before = [0, *accumulate(tag != " " for tag, *_rest in entries)]
     extra = [0] * (count + 1)
     for text, position_of in ((old_text, position_of_old), (new_text, position_of_new)):
-        for array in collect_arrays_from_text(text):
+        for array in collect_arrays_from_text(text, reader=reader):
             start = position_of.get(array.line_number)
             end = position_of.get(array.end_line_number)
             if start is None or end is None or start > end:

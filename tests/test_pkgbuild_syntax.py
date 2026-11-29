@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from aur_diff_sentinel.pkgbuild_syntax import collect_arrays_from_text, merge_array_assignments, physical_lines
+from aur_diff_sentinel.pkgbuild_syntax import (
+    ArrayReader,
+    collect_arrays_from_text,
+    merge_array_assignments,
+    physical_lines,
+)
 
 
 class MergeArrayAssignmentsTests(unittest.TestCase):
@@ -43,6 +48,80 @@ class MergeArrayAssignmentsTests(unittest.TestCase):
         merged = merge_array_assignments(arrays, key=lambda array: array.name)
 
         self.assertIs(merged["source"], arrays[0])
+
+
+class ArrayExtentTests(unittest.TestCase):
+    """The BASH reader ends arrays where Bash does: comments and quoting follow Bash rules."""
+
+    @staticmethod
+    def extents(
+        text: str, reader: ArrayReader = ArrayReader.BASH
+    ) -> list[tuple[str, int, int, list[str]]]:
+        return [
+            (array.name, array.line_number, array.end_line_number, [value.value for value in array.values])
+            for array in collect_arrays_from_text(text, reader=reader)
+        ]
+
+    def test_default_reader_keeps_the_legacy_reading(self) -> None:
+        # Quotes reset per line, a backslash escapes everywhere and ``#`` is
+        # ordinary, so the ``)`` in the comment closes the array.
+        text = "source=(\n  a  # mirror (see notes)\n  b\n)\ndepends=(c)"
+
+        self.assertEqual(
+            [(array.name, array.line_number, array.end_line_number) for array in collect_arrays_from_text(text)],
+            [("source", 1, 2), ("depends", 5, 5)],
+        )
+        self.assertEqual(
+            self.extents(text, ArrayReader.LEGACY),
+            [("source", 1, 2, ["a"]), ("depends", 5, 5, ["c"])],
+        )
+        # ``'x\\'`` stays an open string to the legacy reader, so ``source`` swallows ``depends``.
+        self.assertEqual(
+            [(name, start, end) for name, start, end, _values in self.extents("source=('x\\' y)\ndepends=(z)", ArrayReader.LEGACY)],
+            [("source", 1, 2)],
+        )
+
+    def test_parenthesis_in_a_comment_does_not_close_the_array(self) -> None:
+        text = "source=(\n  a  # mirror (see notes)\n  b\n)\ndepends=(c)"
+
+        self.assertEqual(self.extents(text), [("source", 1, 4, ["a", "b"]), ("depends", 5, 5, ["c"])])
+
+    def test_comment_on_the_opening_line_keeps_the_array_open(self) -> None:
+        text = "source=( # see (notes)\n  a\n)"
+
+        self.assertEqual(self.extents(text), [("source", 1, 3, ["a"])])
+
+    def test_backslash_is_literal_inside_single_quotes(self) -> None:
+        text = "source=('x\\' y)\ndepends=(z)"
+
+        self.assertEqual(self.extents(text), [("source", 1, 1, ["x\\", "y"]), ("depends", 2, 2, ["z"])])
+
+    def test_hash_inside_a_word_or_quotes_does_not_open_a_comment(self) -> None:
+        for first_line in (
+            "depends=(foo#bar)",
+            "depends=($#)",
+            "depends=(${#a[@]})",
+            "depends=('#)')",
+            'depends=("#)")',
+            'depends=("\\")")',
+            "depends=(a\\ #)",
+        ):
+            with self.subTest(first_line=first_line):
+                extents = self.extents(f"{first_line}\nsource=(x)")
+                self.assertEqual([(name, start, end) for name, start, end, _values in extents],
+                                 [("depends", 1, 1), ("source", 2, 2)])
+
+    def test_trailing_backslash_joins_the_next_line_to_the_current_word(self) -> None:
+        # ``a\`` + newline + ``#)`` is the word ``a#`` followed by ``)``.
+        self.assertEqual(
+            [(name, end) for name, _start, end, _values in self.extents("depends=(a\\\n#)\nsource=(x)")],
+            [("depends", 2), ("source", 3)],
+        )
+        # After a blank the joined ``#`` starts a word, so it opens a comment.
+        self.assertEqual(
+            [(name, end) for name, _start, end, _values in self.extents("depends=(a \\\n#)\n)\nsource=(x)")],
+            [("depends", 3), ("source", 4)],
+        )
 
 
 class PhysicalLinesTests(unittest.TestCase):
