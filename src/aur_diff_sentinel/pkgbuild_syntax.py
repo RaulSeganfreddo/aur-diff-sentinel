@@ -31,10 +31,11 @@ QUOTED_VALUE_RE = re.compile(r"""(['"])(.*?)\1""")
 
 
 class LineState(NamedTuple):
-    """How a line of an array starts: inside a quote, and at the start of a word."""
+    """How a line of an array starts: inside a quote, at the start of a word, inside a ``[subscript]``."""
 
     quote: str | None = None
     word_start: bool = True
+    subscript_depth: int = 0
 
 
 LINE_START = LineState()
@@ -63,6 +64,8 @@ _WORD_BREAKS = frozenset(" \t|&;(<>")
 _BLANKS = frozenset(" \t\n\r")
 # Characters a backslash escapes inside double quotes.
 _DOUBLE_QUOTE_ESCAPES = frozenset('$`"\\\n')
+# Array subscripts read without arithmetic: decimal literals Bash cannot wrap around.
+_DECIMAL_SUBSCRIPT_RE = re.compile(r"[ \t\n]*([+-]?(?:0|[1-9][0-9]{0,17}))[ \t\n]*")
 VCS_PREFIXES = ("git+", "hg+", "svn+", "bzr+")
 ArrayKey = TypeVar("ArrayKey", bound=Hashable)
 
@@ -83,6 +86,15 @@ class ArrayValue:
 
 
 @dataclass(frozen=True)
+class ArrayElement:
+    """A word of an array as written, with its ``[subscript]=`` or ``[subscript]+=`` removed."""
+
+    value: ArrayValue
+    subscript: str | None = None
+    append: bool = False
+
+
+@dataclass(frozen=True)
 class ParsedArray:
     name: str
     operator: str
@@ -93,6 +105,10 @@ class ParsedArray:
     sign: str = ""
     changed: bool = False
     end_line_number: int = 0
+    # The words in file order, kept only when one has a subscript, so that
+    # ``+=`` appends can be placed as Bash places them. A merged array kept in
+    # file order has the words of all its assignments.
+    elements: tuple[ArrayElement, ...] = ()
 
     @property
     def suffix(self) -> str:
@@ -223,70 +239,159 @@ def merge_array_assignments(
     *,
     key: Callable[[ParsedArray], ArrayKey],
 ) -> dict[ArrayKey, ParsedArray]:
-    # Values grow in a list per key, so many ``+=`` appends stay linear.
+    # Assignments are collected per key and joined once, so many ``+=`` appends stay linear.
     latest: dict[ArrayKey, ParsedArray] = {}
-    values: dict[ArrayKey, list[ArrayValue]] = {}
-    appended_keys: set[ArrayKey] = set()
+    assignments: dict[ArrayKey, list[ParsedArray]] = {}
     for array in arrays:
         array_key = key(array)
         if array.operator != "+=" or array_key not in latest:
-            latest[array_key] = array
-            values[array_key] = list(array.values)
-            appended_keys.discard(array_key)
-            continue
-        collected = values[array_key]
-        offset = len(collected)
-        collected.extend(replace(value, index=offset + value.index) for value in array.values)
+            assignments[array_key] = [array]
+        else:
+            assignments[array_key].append(array)
         latest[array_key] = array
-        appended_keys.add(array_key)
-    return {
-        array_key: replace(array, values=tuple(values[array_key])) if array_key in appended_keys else array
-        for array_key, array in latest.items()
-    }
+    merged: dict[ArrayKey, ParsedArray] = {}
+    for array_key, array in latest.items():
+        appended = assignments[array_key]
+        if len(appended) == 1:
+            merged[array_key] = array
+            continue
+        elements = array.elements
+        if any(assignment.elements for assignment in appended):
+            chain = [tuple(_array_elements(assignment)) for assignment in appended]
+            values, placed = _bash_array_values(chain)
+            if not placed:
+                # Kept in file order, the merged array reads the same as all its words in one assignment.
+                elements = tuple(element for assignment in chain for element in assignment)
+        else:
+            values = []
+            for assignment in appended:
+                offset = len(values)
+                values.extend(replace(value, index=offset + value.index) for value in assignment.values)
+        merged[array_key] = replace(array, values=tuple(values), elements=elements)
+    return merged
+
+
+def unresolved_subscript(array: ParsedArray) -> ArrayElement | None:
+    """Return the first element whose subscript is not a decimal literal.
+
+    Bash computes such a subscript when the PKGBUILD runs, so the values of the
+    array are kept in file order and may not be those makepkg uses.
+    """
+    return next(
+        (
+            element
+            for element in array.elements
+            if element.subscript is not None and _DECIMAL_SUBSCRIPT_RE.fullmatch(element.subscript) is None
+        ),
+        None,
+    )
+
+
+def _array_elements(array: ParsedArray) -> Iterable[ArrayElement]:
+    return array.elements or (ArrayElement(value) for value in array.values)
+
+
+def _bash_array_values(assignments: Iterable[Iterable[ArrayElement]]) -> tuple[list[ArrayValue], bool]:
+    """Place the elements of an assignment and its ``+=`` appends at their Bash indices.
+
+    A word without a subscript goes after the last index assigned (an append
+    starts after the highest index), ``[i]=`` replaces element ``i``,
+    ``[i]+=`` appends to its text and a negative ``i`` counts from the end.
+    A negative ``i`` before the start of the array ends its assignment, as
+    Bash rejects it there. Subscripts are read only as decimal literals: if
+    one is anything else, every value is kept in file order.
+    """
+    # Each element as its last word and the texts joined into it, joined once at the end.
+    slots: dict[int, tuple[ArrayValue, list[str]]] = {}
+    in_file_order: list[ArrayValue] = []
+    top = 0  # one more than the highest index assigned
+    placed = True
+    for elements in assignments:
+        next_index: int | None = top
+        for element in elements:
+            in_file_order.append(element.value)
+            if not placed or next_index is None:
+                continue
+            index = next_index
+            if element.subscript is not None:
+                literal = _DECIMAL_SUBSCRIPT_RE.fullmatch(element.subscript)
+                if literal is None:
+                    placed = False
+                    continue
+                index = int(literal.group(1))
+                if index < 0:
+                    index += top
+                if index < 0:
+                    next_index = None
+                    continue
+            texts = slots[index][1] if element.append and index in slots else []
+            texts.append(element.value.value)
+            slots[index] = (element.value, texts)
+            next_index = index + 1
+            top = max(top, next_index)
+    if not placed:
+        return [replace(value, index=position) for position, value in enumerate(in_file_order)], placed
+    values = []
+    for position, index in enumerate(sorted(slots)):
+        value, texts = slots[index]
+        values.append(replace(value, index=position, value=texts[0] if len(texts) == 1 else "".join(texts)))
+    return values, placed
 
 
 def _parsed_array(block: _ArrayBlock) -> ParsedArray:
     words = _bash_array_words(block) if block.reader is ArrayReader.BASH else _legacy_array_words(block)
-    values = tuple(
+    values = [
         ArrayValue(
             name=block.name,
-            value=token,
+            value=word.value,
             index=index,
-            line_number=line_number,
-            line_content=content,
+            line_number=word.line_number,
+            line_content=word.line_content,
             filename=block.filename,
             sign=block.sign,
         )
-        for index, (token, line_number, content) in enumerate(words)
-    )
+        for index, word in enumerate(words)
+    ]
+    elements: tuple[ArrayElement, ...] = ()
+    if any(word.subscript is not None for word in words):
+        elements = tuple(
+            ArrayElement(value, word.subscript, word.append) for value, word in zip(values, words, strict=True)
+        )
+        values, _placed = _bash_array_values([elements])
     return ParsedArray(
         name=block.name,
         operator=block.operator,
         filename=block.filename,
         line_number=block.line_number,
         line_content=block.line_content,
-        values=values,
+        values=tuple(values),
         sign=block.sign,
         changed=block.changed,
         end_line_number=block.lines[-1][0],
+        elements=elements,
     )
 
 
-# (value, line number, line content) of each word of an array
-_ArrayWords = list[tuple[str, int, str]]
+class _Word(NamedTuple):
+    value: str
+    line_number: int
+    line_content: str
+    # The text inside a leading ``[subscript]=`` (``None`` without one), and whether it was ``+=``.
+    subscript: str | None = None
+    append: bool = False
 
 
-def _legacy_array_words(block: _ArrayBlock) -> _ArrayWords:
-    words: _ArrayWords = []
+def _legacy_array_words(block: _ArrayBlock) -> list[_Word]:
+    words: list[_Word] = []
     for line_number, content, _state in block.lines:
         assignment = ARRAY_START_RE.match(content)
         value_text = _legacy_array_value_text(assignment.group(3) if assignment else content)
         for token in split_array_values(value_text, quoted_fallback=True) if value_text else ():
-            words.append((token, line_number, content))
+            words.append(_Word(token, line_number, content))
     return words
 
 
-def _bash_array_words(block: _ArrayBlock) -> _ArrayWords:
+def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
     """Split a whole array into words as Bash does.
 
     Quotes, comments and the closing ``)`` follow ``scan_array_line``, but over
@@ -295,14 +400,32 @@ def _bash_array_words(block: _ArrayBlock) -> _ArrayWords:
     double quotes a backslash escapes only ``$``, a backquote, ``"``, ``\\``
     and the newline. A carriage return ends a word, as ``shlex`` reads it. Each
     word keeps the line it starts on.
+
+    A ``[`` that starts a word opens a subscript, which runs to the matching
+    ``]`` across blanks, ``)``, ``#`` and lines. Followed by an unquoted ``=``
+    or ``+=`` it is removed from the word and returned apart.
     """
-    words: _ArrayWords = []
+    words: list[_Word] = []
     word: list[str] | None = None
     word_line = (block.line_number, block.line_content)
     quote: str | None = None
     word_start = True
+    depth = 0  # nesting of the ``[...]`` that starts a word
+    subscript: list[str] | None = None  # its text, if it starts the current word
+    after_subscript = ""  # "]" right after the subscript, "+" after ``]+``
+    assignment: tuple[str, bool] | None = None
     chars = _array_chars(block)
     for char, line in chars:
+        if depth and subscript is not None:
+            subscript.append(char)
+        # Bash removes backslash-newline first, so it keeps ``]`` or ``]+`` waiting for ``=``.
+        held = after_subscript
+        if after_subscript:
+            if char == "=" and subscript is not None:
+                assignment = ("".join(subscript), after_subscript == "+")
+                word, after_subscript = [], ""
+                continue
+            after_subscript = "+" if char == "+" and after_subscript == "]" else ""
         if quote == "'":
             if char == "'":
                 quote = None
@@ -319,20 +442,35 @@ def _bash_array_words(block: _ArrayBlock) -> _ArrayWords:
         elif char == "\\":
             char = next(chars, ("\n", line))[0]
             if char == "\n":
+                if depth and subscript is not None:
+                    subscript.pop()
+                after_subscript = held
                 continue
             word_start = False
         elif char in {"'", '"'}:
             quote = char
             word_start = False
             char = ""
+        elif depth:
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if not depth and subscript is not None:
+                    subscript.pop()
+                    after_subscript = "]"
+        elif char == "[" and word_start:
+            depth = 1
+            word_start = False
+            subscript = [] if word is None else None
         elif char == ")":
             break
         elif char in _BLANKS or (char == "#" and word_start):
             if char == "#":
                 char = next((c for c, _line in chars if c == "\n"), "\n")
             if word is not None:
-                words.append(("".join(word), *word_line))
-                word = None
+                words.append(_Word("".join(word), *word_line, *(assignment or ())))
+                word, subscript, assignment = None, None, None
             word_start = char != "\r"
             continue
         else:
@@ -341,7 +479,7 @@ def _bash_array_words(block: _ArrayBlock) -> _ArrayWords:
             word, word_line = [], line
         word.append(char)
     if word is not None:
-        words.append(("".join(word), *word_line))
+        words.append(_Word("".join(word), *word_line, *(assignment or ())))
     return words
 
 
@@ -544,9 +682,11 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
     left open continue on the next line. An unquoted ``#`` opens a comment only
     at the start of a word: ``foo#bar``, ``$#`` and ``${#a[@]}`` stay words. A
     trailing backslash joins the next line to the current word, so a ``#``
-    there does not open a comment.
+    there does not open a comment. A ``[`` at the start of a word opens a
+    subscript up to the matching ``]``, inside which ``)``, blanks, ``#`` and
+    newlines are ordinary characters.
     """
-    quote, word_start = state
+    quote, word_start, depth = state
     escape = False
     for index, char in enumerate(content):
         if escape:
@@ -559,7 +699,7 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
             continue
         if char == "\\":
             if quote is None and index == len(content) - 1:
-                return None, LineState(None, word_start)
+                return None, LineState(None, word_start, depth)
             escape = True
             continue
         if quote == '"':
@@ -570,6 +710,16 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
             quote = char
             word_start = False
             continue
+        if depth:
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+            continue
+        if char == "[" and word_start:
+            depth = 1
+            word_start = False
+            continue
         if char == ")":
             return index, LINE_START
         if char in _WORD_BREAKS:
@@ -578,5 +728,5 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
         if char == "#" and word_start:
             return None, LINE_START
         word_start = False
-    # The newline ends the word unless it is quoted.
-    return None, LineState(quote, quote is None)
+    # The newline ends the word unless it is quoted or inside a subscript.
+    return None, LineState(quote, quote is None and not depth, depth)

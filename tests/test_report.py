@@ -289,6 +289,7 @@ class ReportTests(unittest.TestCase):
             dependency-added javascript-tooling-dependency-added build-tool-dependency-added
             aur-dependency-added dependency-moved dependency-removed temporary-directory-package-install
             suspicious-live-install-sequence dependency-with-risk-signals vcs-ref-unpinned source-owner-changed
+            array-subscript-unresolved
         """.split()
         for rule_id in current_rule_ids:
             with self.subTest(rule_id=rule_id):

@@ -9,6 +9,7 @@ from aur_diff_sentinel.dependency_diff import (
 )
 from aur_diff_sentinel.metadata_diff import find_added_metadata_files
 from aur_diff_sentinel.models import Finding, merge_array_findings
+from aur_diff_sentinel.pkgbuild_analysis import find_unresolved_subscripts
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays, collect_diff_arrays
 from aur_diff_sentinel.pkgbuild_syntax import ARRAY_READERS, ArrayReader
 from aur_diff_sentinel.source_checksum_diff import (
@@ -111,4 +112,5 @@ def _findings_for_arrays(
         findings.extend(find_checksum_count_mismatches(scoped_arrays))
         findings.extend(find_added_checksum_skips(scoped_arrays))
         findings.extend(find_dependency_changes(scoped_arrays, is_aur_package=is_aur_package))
+        findings.extend(find_unresolved_subscripts(scoped_arrays))
     return findings

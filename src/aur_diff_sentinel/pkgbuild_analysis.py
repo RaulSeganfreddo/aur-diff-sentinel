@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
+from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import (
     ARRAY_READERS,
     ArrayReader,
@@ -9,7 +11,54 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     is_source_name,
     is_vcs_source,
     merge_array_assignments,
+    unresolved_subscript,
 )
+
+UNRESOLVED_SUBSCRIPT_MESSAGE = "Array subscript could not be read"
+UNRESOLVED_SUBSCRIPT_HINT = (
+    "Bash computes this subscript when the PKGBUILD runs, so the array was read in file order "
+    "and may not hold the values makepkg uses."
+)
+
+
+def analyze_array_subscripts(text: str, *, filename: str | None = None) -> list[Finding]:
+    """Report arrays with a subscript that is not a decimal literal, once per assignment."""
+    findings: list[Finding] = []
+    for array in collect_arrays_from_text(text, filename=filename, reader=ArrayReader.BASH):
+        element = unresolved_subscript(array)
+        if element is not None:
+            findings.append(
+                Finding(
+                    rule_id="array-subscript-unresolved",
+                    severity=Severity.MEDIUM,
+                    message=UNRESOLVED_SUBSCRIPT_MESSAGE,
+                    line_number=element.value.line_number,
+                    line_content=element.value.line_content,
+                    hint=UNRESOLVED_SUBSCRIPT_HINT,
+                    filename=filename,
+                )
+            )
+    return findings
+
+
+def find_unresolved_subscripts(arrays: DiffArrays) -> list[Finding]:
+    """Report changed arrays of the candidate with a subscript that is not a decimal literal."""
+    findings: list[Finding] = []
+    for array in arrays.added:
+        element = unresolved_subscript(array)
+        if element is not None:
+            findings.append(
+                diff_finding(
+                    rule_id="array-subscript-unresolved",
+                    severity=Severity.MEDIUM,
+                    message=UNRESOLVED_SUBSCRIPT_MESSAGE,
+                    hint=UNRESOLVED_SUBSCRIPT_HINT,
+                    location=element.value,
+                    old_value=None,
+                    new_value=element.value.value,
+                )
+            )
+    return findings
 
 
 def analyze_pkgbuild_checksums(text: str, *, filename: str | None = None) -> list[Finding]:

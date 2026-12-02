@@ -111,6 +111,15 @@ EXPLANATIONS: dict[str, Explanation] = {
         inspect="Check whether the skipped checksum corresponds to a VCS source or a downloaded archive.",
         summary="checksum verification skipped",
     ),
+    "array-subscript-unresolved": Explanation(
+        what="An array element uses a subscript that is not a plain number, such as a variable or arithmetic.",
+        why=(
+            "Bash computes the subscript when the PKGBUILD runs, so a static reading cannot tell which value "
+            "ends up where, or which pieces are joined into one value."
+        ),
+        inspect="Work out by hand the values Bash assigns to the array and check every source among them.",
+        summary="unreadable array subscript",
+    ),
     # -- source_checksum_diff.py --
     "source-url-added": Explanation(
         what="A new source URL was added to the PKGBUILD.",

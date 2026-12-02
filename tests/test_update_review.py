@@ -1951,7 +1951,7 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
             return sorted(
                 (f.rule_id, f.severity.name, f.line_number, f.old_value, f.new_value)
                 for f in findings
-                if f.rule_id.startswith(("source-", "dependency-"))
+                if f.rule_id.startswith(("source-", "dependency-", "array-"))
             )
 
         write(self.root / "old", old)
@@ -2123,6 +2123,58 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
     def test_continued_lines_of_an_ordinary_update_add_no_finding(self) -> None:
         old = "source=(https://example.org/a-1.tar.gz \\\n        fix.patch)\ndepends=(glibc \\\n         zlib)\n"
         new = "source=(https://example.org/a-2.tar.gz \\\n        fix.patch)\ndepends=(glibc \\\n         zlib)\n"
+
+        self.assert_both_modes(old, new, [])
+
+    def test_url_behind_a_subscript_is_reported(self) -> None:
+        old = "source=('https://good.example.org/a.tar.gz')\n"
+        new = "source=('https://good.example.org/a.tar.gz' [5]=https://evil.example.net/b.tar.gz)\n"
+
+        self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 1, None, "https://evil.example.net/b.tar.gz")])
+
+    def test_parenthesis_inside_a_subscript_does_not_end_the_array(self) -> None:
+        old = "source=('https://good.example.org/a.tar.gz')\n"
+        new = "source=([(0)]=https://evil.example.net/a.tar.gz)\n"
+
+        self.assert_both_modes(old, new, [
+            ("array-subscript-unresolved", "MEDIUM", 1, None, "https://evil.example.net/a.tar.gz"),
+            ("source-domain-changed", "HIGH", 1, "https://good.example.org/a.tar.gz", "https://evil.example.net/a.tar.gz"),
+        ])
+
+    def test_subscripted_append_is_reported(self) -> None:
+        old = "source=('https://good.example.org/a.tar.gz')\n"
+        new = "source=('https://good.example.org/a.tar.gz')\nsource+=([0]=https://evil.example.net/a.tar.gz)\n"
+        added = ("source-url-added", "MEDIUM", 2, None, "https://evil.example.net/a.tar.gz")
+        # Only the effective view of ``updates`` sees that the append replaces the URL.
+        replaced = ("source-domain-changed", "HIGH", 2, "https://good.example.org/a.tar.gz", "https://evil.example.net/a.tar.gz")
+
+        self.assertEqual(self.results(old, new), {"--diff": [added], "updates": sorted([added, replaced])})
+
+    def test_unreadable_subscript_is_reported(self) -> None:
+        # With ``x`` unset Bash joins the two words into one URL, which the file order never shows.
+        old = "source=('https://good.example.org/a.tar.gz')\n"
+        new = "source=(https: [x]+=//evil.example.net/a.tar.gz)\n"
+
+        self.assert_both_modes(old, new, [
+            ("array-subscript-unresolved", "MEDIUM", 1, None, "//evil.example.net/a.tar.gz"),
+        ])
+
+    def test_unreadable_subscript_in_an_unchanged_assignment_is_reported_with_the_effective_value(self) -> None:
+        old = "source=(https: [x]+=//good.example.org/a.tar.gz)\nsource+=(b.patch)\n"
+        new = "source=(https: [x]+=//good.example.org/a.tar.gz)\nsource+=(c.patch)\n"
+        unresolved = ("array-subscript-unresolved", "MEDIUM", 1, None, "//good.example.org/a.tar.gz")
+
+        self.assertEqual(self.results(old, new), {"--diff": [], "updates": [unresolved]})
+
+    def test_unchanged_unreadable_subscript_is_not_reported(self) -> None:
+        old = "depends=([x]=glibc)\nsource=('https://example.org/a-1.tar.gz')\n"
+        new = "depends=([x]=glibc)\nsource=('https://example.org/a-2.tar.gz')\n"
+
+        self.assert_both_modes(old, new, [])
+
+    def test_ordinary_update_of_a_subscripted_array_adds_no_finding(self) -> None:
+        old = "source=([0]=https://example.org/a-1.tar.gz [1]=fix.patch)\nsha256sums=([0]=abc [1]=def)\n"
+        new = "source=([0]=https://example.org/a-2.tar.gz [1]=fix.patch)\nsha256sums=([0]=123 [1]=def)\n"
 
         self.assert_both_modes(old, new, [])
 

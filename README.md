@@ -197,8 +197,11 @@ analysis. Manual review is still required.
   outside the hunk context is not compared; `updates` widens the context to whole
   changed arrays, as far as the parser can delimit them.
 - Arrays are read twice, line by line with simple quoting and as a whole with
-  Bash quoting, comments and line continuations, and the findings of both
-  readings are reported. Neither sees shell state outside the arrays, such as an
+  Bash quoting, comments, line continuations and `[index]=` elements, and the
+  findings of both readings are reported. Bash computes a subscript that is not
+  a decimal number, such as `[i]=`, when the `PKGBUILD` runs: such an array is
+  read in file order and reported as `array-subscript-unresolved` for manual
+  review. Neither reading sees shell state outside the arrays, such as an
   array opener inside a string or text right after the closing parenthesis, and
   when the readings disagree the same entry can be reported under two rules.
 - Checksum entries are compared by position, so an entry inserted before an

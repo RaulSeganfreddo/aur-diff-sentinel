@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import unittest
 
 from aur_diff_sentinel.pkgbuild_syntax import (
@@ -191,6 +192,119 @@ class BashArrayValueTests(unittest.TestCase):
         ])
 
         self.assertEqual(self.values(text), self.values(text, ArrayReader.LEGACY))
+
+
+class SubscriptTests(unittest.TestCase):
+    """The BASH reader places ``[index]=value`` words where Bash does."""
+
+    @staticmethod
+    def values(text: str, reader: ArrayReader = ArrayReader.BASH) -> list[list[tuple[str, int, int]]]:
+        return [
+            [(value.value, value.index, value.line_number) for value in array.values]
+            for array in collect_arrays_from_text(text, reader=reader)
+        ]
+
+    @staticmethod
+    def merged(text: str) -> list[str]:
+        arrays = collect_arrays_from_text(text, reader=ArrayReader.BASH)
+        (array,) = merge_array_assignments(arrays, key=lambda array: array.name).values()
+        values = [value.value for value in array.values]
+        assert [value.index for value in array.values] == list(range(len(values)))
+        return values
+
+    def test_subscripts_place_values_by_index(self) -> None:
+        cases = {
+            "source=('https://a/x' [5]=https://evil/x z)": [
+                [("https://a/x", 0, 1), ("https://evil/x", 1, 1), ("z", 2, 1)]
+            ],
+            "sha256sums=([1]=SKIP [0]=abc)": [[("abc", 0, 1), ("SKIP", 1, 1)]],
+            "depends=([1]=a b c [0]=z)": [[("z", 0, 1), ("a", 1, 1), ("b", 2, 1), ("c", 3, 1)]],
+            # A later subscript overwrites the element.
+            "depends=(a [0]=b)": [[("b", 0, 1)]],
+            "depends=([1]=x y [1]=z)": [[("z", 0, 1), ("y", 1, 1)]],
+            # ``[index]+=`` appends to the element.
+            "source=(https://ev [0]+=il.example/x)": [[("https://evil.example/x", 0, 1)]],
+            # Negative subscripts count from the end; ``+0``, ``-0`` and blanks are decimal too.
+            "depends=([1]=x [-2]=y [ +3 ]=w [-0]=v)": [[("v", 0, 1), ("x", 1, 1), ("w", 2, 1)]],
+            "depends=([5]=)": [[("", 0, 1)]],
+            # Bash rejects a negative subscript before the start and drops the rest of the list.
+            "source=(https: [0]+=//evil/x [-4]=y z)": [[("https://evil/x", 0, 1)]],
+            "depends=(['3']=x \"y\")": [[("x", 0, 1), ("y", 1, 1)]],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.values(text), expected)
+
+    def test_a_subscript_is_one_word_across_blanks_parentheses_and_lines(self) -> None:
+        cases = {
+            "source=([(0)]=https://evil/x)\ndepends=(z)": [[("https://evil/x", 0, 1)], [("z", 0, 2)]],
+            "depends=([ 1\n]=x y)": [[("x", 0, 1), ("y", 1, 2)]],
+            "depends=([\\\n1]=x)": [[("x", 0, 1)]],
+            "depends=([1 # ) ]=x)\nsource=(z)": [[("x", 0, 1)], [("z", 0, 2)]],
+            "depends=(a\n  [ ) ]x y)": [[("a", 0, 1), ("[ ) ]x", 1, 2), ("y", 2, 2)]],
+            # Bash removes backslash-newline before it looks for ``=`` after the subscript.
+            "source=(x [1]\\\n=https://evil/a y)": [[("x", 0, 1), ("https://evil/a", 1, 1), ("y", 2, 2)]],
+            "source=(https: [0]+\\\n=//evil/a)": [[("https://evil/a", 0, 1)]],
+            # Bash rejects an unclosed subscript, and so the rest of the file.
+            "depends=(x [b)\nsource=(y)": [],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.values(text), expected)
+
+    def test_words_that_are_not_subscript_assignments_stay_literal(self) -> None:
+        text = "depends=('[5]'=a \"[5]=b\" \\[5]=c [5]\"=\"d [5]\\=e [5]x ''[5]=f x[5]=g [5] [5]'+'=h)"
+
+        self.assertEqual(
+            [value for value, _index, _line in self.values(text)[0]],
+            ["[5]=a", "[5]=b", "[5]=c", "[5]=d", "[5]=e", "[5]x", "[5]=f", "x[5]=g", "[5]", "[5]+=h"],
+        )
+
+    def test_subscripts_that_are_not_decimal_literals_keep_every_value_in_file_order(self) -> None:
+        for text in (
+            "depends=([pkgrel]=x y [0]=z)",
+            "depends=([010]=x y [0]=z)",
+            "depends=([1+1]=x y [0]=z)",
+            "depends=([\"1\"]=x y [0]=z)",
+            "depends=([99999999999999999999]=x y [0]=z)",
+            "depends=([" + "9" * 5000 + "]=x y [0]=z)",
+        ):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(self.values(text), [[("x", 0, 1), ("y", 1, 1), ("z", 2, 1)]])
+
+    def test_appends_apply_subscripts_to_the_whole_array(self) -> None:
+        cases = {
+            "source=(p q r)\nsource+=([0]=x y)": ["x", "y", "r"],
+            "source=([5]=p)\nsource+=(r)": ["p", "r"],
+            "source=([3]=p [1]=q)\nsource+=(r)": ["q", "p", "r"],
+            "source=([5]=p [7]=c)\nsource+=([6]=b)": ["p", "b", "c"],
+            "source=(p q r)\nsource+=([-1]+=x y)": ["p", "q", "rx", "y"],
+            "source=(p)\nsource+=(q)\nsource+=([0]+=x)": ["px", "q"],
+            "source=(p q)\nsource+=([pkgrel]=x)\nsource+=([0]=y)": ["p", "q", "x", "y"],
+            "source=(p q)\nsource+=(r)": ["p", "q", "r"],
+            "source=(p)\nsource+=([-3]=x y)\nsource+=(z)": ["p", "z"],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.merged(text), expected)
+
+    def test_many_appends_to_one_element_stay_linear(self) -> None:
+        # Joining each ``[0]+=`` into the element at once would copy about 20 GB here.
+        piece = "x" * 100
+        text = "source=(" + " ".join(f"[0]+={piece}" for _ in range(20000)) + ")"
+
+        started = time.monotonic()
+        (array,) = collect_arrays_from_text(text, reader=ArrayReader.BASH)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual([len(value.value) for value in array.values], [100 * 20000])
+        self.assertLess(elapsed, 5.0)
+
+    def test_legacy_reader_keeps_subscripts_literally(self) -> None:
+        self.assertEqual(
+            self.values("source=('https://a/x' [5]=https://evil/x)", ArrayReader.LEGACY),
+            [[("https://a/x", 0, 1), ("[5]=https://evil/x", 1, 1)]],
+        )
 
 
 class PhysicalLinesTests(unittest.TestCase):

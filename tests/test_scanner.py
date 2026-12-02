@@ -125,6 +125,43 @@ class ScannerTests(unittest.TestCase):
             [("checksum-skip", Severity.HIGH, 2)],
         )
 
+    def test_skipped_checksum_behind_a_subscript_is_reported(self) -> None:
+        # Bash puts the SKIP at index 0, on the tarball rather than the git source.
+        for checksums in ("sha256sums=([1]=abc [0]=SKIP)", "sha256sums=([1]=abc [0]\\\n=SKIP)"):
+            with self.subTest(checksums=checksums):
+                text = lines(
+                    "source=('https://example.org/a.tar.gz' 'git+https://example.org/r.git')",
+                    checksums,
+                )
+
+                self.assertEqual(
+                    [(f.severity, f.line_number) for f in scan_text(text) if f.rule_id == "checksum-skip"],
+                    [(Severity.HIGH, 2)],
+                )
+
+    def test_unreadable_array_subscript_is_reported(self) -> None:
+        text = lines(
+            "pkgname=example",
+            "source=('https://example.org/a.tar.gz'",
+            "        https: [x]+=//evil.example/b.tar.gz)",
+            "depends=([pkgrel]=glibc)",
+        )
+
+        self.assertEqual(
+            [(f.rule_id, f.severity, f.line_number) for f in scan_text(text) if f.rule_id == "array-subscript-unresolved"],
+            [("array-subscript-unresolved", Severity.MEDIUM, 3), ("array-subscript-unresolved", Severity.MEDIUM, 4)],
+        )
+
+    def test_decimal_or_quoted_subscripts_are_not_reported_as_unreadable(self) -> None:
+        text = lines(
+            "source=([0]=https://example.org/a.tar.gz [1]=b.patch)",
+            "sha256sums=([1]=abc [0]=def)",
+            "depends=('[x]=glibc' \"[y]=zlib\")",
+            "_doc='source=([x]=y)'",
+        )
+
+        self.assertNotIn("array-subscript-unresolved", [f.rule_id for f in scan_text(text)])
+
     def test_skipped_checksum_is_reported_once_for_an_ordinary_pkgbuild(self) -> None:
         text = lines(
             "source=('https://example.org/a.tar.gz' 'b.patch')",

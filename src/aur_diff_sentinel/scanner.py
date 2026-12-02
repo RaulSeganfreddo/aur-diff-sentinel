@@ -6,7 +6,7 @@ from dataclasses import replace
 from aur_diff_sentinel.correlation import sequence_findings, with_composite_findings
 from aur_diff_sentinel.diff_analysis import analyze_source_diff
 from aur_diff_sentinel.models import Finding, Rule, SourceLine
-from aur_diff_sentinel.pkgbuild_analysis import analyze_pkgbuild_checksums
+from aur_diff_sentinel.pkgbuild_analysis import analyze_array_subscripts, analyze_pkgbuild_checksums
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
 from aur_diff_sentinel.rules import RULES
@@ -159,6 +159,7 @@ def scan_text(
     if include_contextual:
         findings.extend(sequence_findings(lines))
         findings.extend(analyze_pkgbuild_checksums(text, filename=filename))
+        findings.extend(analyze_array_subscripts(text, filename=filename))
         findings = with_composite_findings(findings, filenames=(filename,))
     return _sort_findings(findings)
 
