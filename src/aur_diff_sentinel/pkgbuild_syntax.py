@@ -10,26 +10,23 @@ from urllib.parse import ParseResult, urlparse
 
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+# Bash and makepkg tell ``source`` from ``SOURCE``, so the names are matched
+# exactly; an architecture suffix such as ``_x86_64`` is read in any case.
+_SUFFIX = r"(?i:_[a-z0-9_]+)"
 _ARRAY_NAMES = (
-    r"source(?:_[a-z0-9_]+)?|depends(?:_[a-z0-9_]+)?|"
-    r"makedepends(?:_[a-z0-9_]+)?|checkdepends(?:_[a-z0-9_]+)?|"
-    r"optdepends(?:_[a-z0-9_]+)?|"
-    r"(?:md5|sha1|sha224|sha256|sha384|sha512|b2)sums(?:_[a-z0-9_]+)?"
+    rf"source(?:{_SUFFIX})?|depends(?:{_SUFFIX})?|"
+    rf"makedepends(?:{_SUFFIX})?|checkdepends(?:{_SUFFIX})?|"
+    rf"optdepends(?:{_SUFFIX})?|"
+    rf"(?:md5|sha1|sha224|sha256|sha384|sha512|b2)sums(?:{_SUFFIX})?"
 )
-ARRAY_START_RE = re.compile(rf"^\s*({_ARRAY_NAMES})\s*(\+?=)\s*(.*)$", re.IGNORECASE)
-_ARRAY_NAME_RE = re.compile(_ARRAY_NAMES, re.IGNORECASE)
+ARRAY_START_RE = re.compile(rf"^\s*({_ARRAY_NAMES})\s*(\+?=)\s*(.*)$")
+_ARRAY_NAME_RE = re.compile(_ARRAY_NAMES)
 # An array name followed by a subscript or an assignment operator, outside a ``${...}`` or ``$name``.
 _QUOTE_CHARS_RE = re.compile(r"[\\'\"]")
-_ARRAY_NAME_USE_RE = re.compile(rf"(?<![\w${{#!])(?:{_ARRAY_NAMES})(\[|\+?=)", re.IGNORECASE)
-SOURCE_ARRAY_RE = re.compile(r"^source(?P<suffix>_[a-z0-9_]+)?$", re.IGNORECASE)
-DEPENDENCY_ARRAY_RE = re.compile(
-    r"^(?P<group>depends|makedepends|checkdepends|optdepends)(?P<suffix>_[a-z0-9_]+)?$",
-    re.IGNORECASE,
-)
-CHECKSUM_ARRAY_RE = re.compile(
-    r"^(?P<algorithm>md5|sha1|sha224|sha256|sha384|sha512|b2)sums(?P<suffix>_[a-z0-9_]+)?$",
-    re.IGNORECASE,
-)
+_ARRAY_NAME_USE_RE = re.compile(rf"(?<![\w${{#!])(?:{_ARRAY_NAMES})(\[|\+?=)")
+SOURCE_ARRAY_RE = re.compile(rf"^source(?P<suffix>{_SUFFIX})?$")
+DEPENDENCY_ARRAY_RE = re.compile(rf"^(?P<group>depends|makedepends|checkdepends|optdepends)(?P<suffix>{_SUFFIX})?$")
+CHECKSUM_ARRAY_RE = re.compile(rf"^(?P<algorithm>md5|sha1|sha224|sha256|sha384|sha512|b2)sums(?P<suffix>{_SUFFIX})?$")
 QUOTED_VALUE_RE = re.compile(r"""(['"])(.*?)\1""")
 
 

@@ -204,6 +204,27 @@ class ScannerTests(unittest.TestCase):
             [],
         )
 
+    def test_checksums_named_in_another_case_are_not_scanned(self) -> None:
+        text = lines(
+            "source=('https://example.org/a.tar.gz')",
+            "sha256sums=('abc')",
+            "SHA256SUMS=('SKIP')",
+            "B2sums[0]=SKIP",
+        )
+
+        self.assertEqual([f.rule_id for f in scan_text(text) if f.rule_id == "checksum-skip"], [])
+
+    def test_checksums_in_another_case_do_not_hide_a_skip(self) -> None:
+        text = lines(
+            "source=('https://example.org/a.tar.gz')",
+            "sha256sums=('SKIP')",
+            "SHA256SUMS=('abc')",
+        )
+
+        self.assertEqual(
+            [(f.rule_id, f.line_number) for f in scan_text(text) if f.rule_id == "checksum-skip"], [("checksum-skip", 2)]
+        )
+
     def test_skipped_checksum_is_reported_once_for_an_ordinary_pkgbuild(self) -> None:
         text = lines(
             "source=('https://example.org/a.tar.gz' 'b.patch')",

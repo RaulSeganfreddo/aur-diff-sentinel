@@ -2399,6 +2399,45 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
 
         self.assert_both_modes(self.command_pkgbuild(*extra), new, [], prefixes=(*self.RULE_PREFIXES, "checksum-"))
 
+    def test_arrays_named_in_another_case_are_not_read(self) -> None:
+        # Bash and makepkg tell ``source`` from ``SOURCE``: these are other variables.
+        lines = [
+            "SOURCE=('https://mirror.example.net/a.tar.gz')", "Depends=('evil-dep')", "SHA256SUMS=('SKIP')",
+            "true; Sha256sums[0]=SKIP", "declare -a MAKEDEPENDS=('evil-dep')",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                self.assert_both_modes(self.command_pkgbuild(), self.command_pkgbuild(line), [],
+                                       prefixes=(*self.RULE_PREFIXES, "checksum-"))
+
+    def test_array_in_another_case_hides_nothing_of_the_real_one(self) -> None:
+        cases = {
+            # The upper-case array used to make the counts match.
+            ("source+=('https://good.example.org/b.tar.gz')", "SHA256SUMS=('aaa' 'bbb')"): [
+                ("checksum-count-mismatch", "MEDIUM", 5, "2", "1"),
+                ("source-url-added", "MEDIUM", 7, None, "https://good.example.org/b.tar.gz"),
+            ],
+            # An architecture suffix is read in any case.
+            ("source_X86_64=('https://evil.example.net/b.tar.gz')",): [
+                ("source-url-added", "MEDIUM", 7, None, "https://evil.example.net/b.tar.gz"),
+            ],
+        }
+        for extra, expected in cases.items():
+            with self.subTest(extra=extra):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                self.assert_both_modes(self.command_pkgbuild(), self.command_pkgbuild(*extra), expected,
+                                       prefixes=(*self.RULE_PREFIXES, "checksum-"))
+
+    def test_upper_case_array_after_the_real_one_does_not_replace_it_in_updates(self) -> None:
+        new = self.command_pkgbuild(f"source=('{self.EVIL_URL}')", f"SOURCE=('{self.GOOD_URL}')")
+
+        results = self.results(self.command_pkgbuild(), new)
+
+        added = ("source-url-added", "MEDIUM", 7, None, self.EVIL_URL)
+        self.assertEqual(results["--diff"], [added])
+        self.assertEqual(results["updates"], [("source-domain-changed", "HIGH", 7, self.GOOD_URL, self.EVIL_URL), added])
+
 
 class LookalikePkgbuildUpdateReviewTests(TempRootTestCase):
     """A file named like ``PKGBUILD x`` must not mix into the real PKGBUILD state."""
