@@ -4,8 +4,8 @@ from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import (
-    ARRAY_READERS,
     ArrayReader,
+    array_readers,
     collect_arrays_from_text,
     is_checksum_name,
     is_source_name,
@@ -22,23 +22,32 @@ UNRESOLVED_SUBSCRIPT_HINT = (
 
 
 def analyze_array_subscripts(text: str, *, filename: str | None = None) -> list[Finding]:
-    """Report arrays with a subscript that is not a decimal literal, once per assignment."""
-    findings: list[Finding] = []
-    for array in collect_arrays_from_text(text, filename=filename, reader=ArrayReader.BASH):
-        element = unresolved_subscript(array)
-        if element is not None:
-            findings.append(
-                Finding(
-                    rule_id="array-subscript-unresolved",
-                    severity=Severity.MEDIUM,
-                    message=UNRESOLVED_SUBSCRIPT_MESSAGE,
-                    line_number=element.value.line_number,
-                    line_content=element.value.line_content,
-                    hint=UNRESOLVED_SUBSCRIPT_HINT,
-                    filename=filename,
+    """Report arrays with a subscript that is not a decimal literal, once per assignment.
+
+    Arrays are read as Bash does, and also with ``BASH_COMMANDS`` when ``array_readers`` asks for it.
+    """
+    findings: list[Finding] | None = None
+    for reader in array_readers(text):
+        if reader is ArrayReader.LEGACY:
+            continue
+        reader_findings = []
+        for array in collect_arrays_from_text(text, filename=filename, reader=reader):
+            element = unresolved_subscript(array)
+            if element is not None:
+                reader_findings.append(
+                    Finding(
+                        rule_id="array-subscript-unresolved",
+                        severity=Severity.MEDIUM,
+                        message=UNRESOLVED_SUBSCRIPT_MESSAGE,
+                        line_number=element.value.line_number,
+                        line_content=element.value.line_content,
+                        hint=UNRESOLVED_SUBSCRIPT_HINT,
+                        filename=filename,
+                    )
                 )
-            )
-    return findings
+        # The Bash reading's findings are kept as they are, order included.
+        findings = reader_findings if findings is None else merge_array_findings(findings, reader_findings)
+    return findings or []
 
 
 def find_unresolved_subscripts(arrays: DiffArrays) -> list[Finding]:
@@ -68,7 +77,7 @@ def analyze_pkgbuild_checksums(text: str, *, filename: str | None = None) -> lis
     findings of all readers are united, without duplicates.
     """
     findings: list[Finding] | None = None
-    for reader in ARRAY_READERS:
+    for reader in array_readers(text):
         reader_findings = _checksum_skips(text, filename, reader)
         # The first reader's findings are kept as they are, order included.
         findings = reader_findings if findings is None else merge_array_findings(findings, reader_findings)

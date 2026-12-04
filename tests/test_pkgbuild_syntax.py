@@ -4,8 +4,10 @@ import time
 import unittest
 
 from aur_diff_sentinel.pkgbuild_syntax import (
+    ARRAY_READERS,
     ArrayCollector,
     ArrayReader,
+    array_readers,
     collect_arrays_from_text,
     merge_array_assignments,
     physical_lines,
@@ -203,7 +205,7 @@ class PartialArrayTests(unittest.TestCase):
     def flushed(reader: ArrayReader, *lines: str):
         collector = ArrayCollector(reader=reader)
         for number, line in enumerate(lines, start=1):
-            assert collector.feed(line, line_number=number, filename="PKGBUILD", changed=True) is None
+            assert collector.feed(line, line_number=number, filename="PKGBUILD", changed=True) == []
         return collector.flush()
 
     def test_flush_returns_the_open_array_as_partial(self) -> None:
@@ -226,7 +228,7 @@ class PartialArrayTests(unittest.TestCase):
 
     def test_flush_without_an_open_array_returns_nothing(self) -> None:
         collector = ArrayCollector(reader=ArrayReader.BASH)
-        self.assertIsNotNone(collector.feed("source=(a)", line_number=1, filename="PKGBUILD", changed=True))
+        self.assertEqual(len(collector.feed("source=(a)", line_number=1, filename="PKGBUILD", changed=True)), 1)
 
         self.assertIsNone(collector.flush())
 
@@ -381,6 +383,195 @@ class SubscriptTests(unittest.TestCase):
             self.values("source=('https://a/x' [5]=https://evil/x)", ArrayReader.LEGACY),
             [[("https://a/x", 0, 1), ("[5]=https://evil/x", 1, 1)]],
         )
+
+
+class CommandAssignmentTests(unittest.TestCase):
+    """``BASH_COMMANDS`` finds assignments wherever a command starts, as Bash runs them."""
+
+    @staticmethod
+    def values(text: str) -> dict[str, list[str]]:
+        """The values of each array after ``text``, read with ``BASH_COMMANDS`` and merged in file order."""
+        arrays = collect_arrays_from_text(text, reader=ArrayReader.BASH_COMMANDS)
+        merged = merge_array_assignments(arrays, key=lambda array: array.name)
+        return {name: [value.value for value in array.values] for name, array in merged.items()}
+
+    def test_assignment_at_any_command_position_is_read(self) -> None:
+        # Each form assigns the array in Bash 5.3, ``local`` included outside a function.
+        prefixes = [
+            "declare -a ", "declare -g -- ", "typeset ", "local ", "export ", "readonly ", "true; ",
+            "true && ", "false || ", "! ", "b=1 ", "b=(1 2) ", ">&2 ", "2>/dev/null ", "time -p ",
+            "if true; then ", "while ", "{ ", "f() { ", "function f { ", "declare x ",
+        ]
+        for prefix in prefixes:
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.values(f"{prefix}source=(a 'b c'); :"), {"source": ["a", "b c"]})
+
+    def test_assignments_after_one_another_and_after_a_closing_parenthesis_are_read(self) -> None:
+        text = "true; source=(a\n  b) depends=(c); sha256sums=(SKIP) # optdepends=(d)\n"
+
+        self.assertEqual(self.values(text), {"source": ["a", "b"], "depends": ["c"], "sha256sums": ["SKIP"]})
+
+    def test_element_and_scalar_assignments_replace_one_element(self) -> None:
+        # ``a=x`` sets element 0 of an array and ``a+=x`` appends to its text, as ``a[0]=x`` and ``a[0]+=x``.
+        cases = {
+            "source[1]='https://e/y'": ["o1", "https://e/y", "o3"],
+            "source[ 3 ]+=z": ["o1", "o2", "o3", "z"],
+            "true; source=https://e/z": ["https://e/z", "o2", "o3"],
+            "true; source+=x": ["o1x", "o2", "o3"],
+            "declare source[-1]=\"q r\"": ["o1", "o2", "q r"],
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(self.values(f"source=(o1 o2 o3)\n{line}\n"), {"source": expected})
+
+    def test_element_keeps_its_literal_index(self) -> None:
+        (array,) = collect_arrays_from_text("sha256sums[2]=SKIP", reader=ArrayReader.BASH_COMMANDS)
+
+        self.assertEqual((array.operator, [(v.value, v.index) for v in array.values]), ("+=", [("SKIP", 2)]))
+        self.assertIsNone(unresolved_subscript(array))
+
+    def test_element_with_a_computed_subscript_is_unresolved(self) -> None:
+        (array,) = collect_arrays_from_text("true; sha256sums[$i]=SKIP", reader=ArrayReader.BASH_COMMANDS)
+
+        self.assertEqual(unresolved_subscript(array).value.value, "SKIP")
+
+    def test_declaration_assigns_compound_values_first(self) -> None:
+        # Bash assigns ``a=(...)`` while it expands the arguments of declare, then the others in order.
+        cases = {
+            "declare sha256sums[0]=SKIP sha256sums=(abc def)": ["SKIP", "def"],
+            "declare sha256sums=(abc def) sha256sums[0]=SKIP": ["SKIP", "def"],
+            "sha256sums[0]=SKIP sha256sums=(abc def)": ["abc", "def"],
+            "export sha256sums=SKIP sha256sums=(abc def); sha256sums[1]=x": ["SKIP", "x"],
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(self.values(line + "\n"), {"sha256sums": expected})
+
+    def test_declaration_element_before_a_compound_value_left_open_is_kept(self) -> None:
+        # The SKIP is read before the array it follows in Bash, so it stays among the values read.
+        arrays = collect_arrays_from_text(
+            "declare sha256sums[0]=SKIP sha256sums=(abc\n  def) sha256sums[1]=x\n", reader=ArrayReader.BASH_COMMANDS
+        )
+
+        self.assertEqual([[value.value for value in array.values] for array in arrays], [["SKIP"], ["abc", "def"], ["x"]])
+
+    def test_declare_reads_a_parenthesised_string_as_a_compound_value(self) -> None:
+        cases = {
+            "declare -a source='(https://e/x b)'": ["https://e/x", "b"],
+            "typeset source=\"(x 'y z')\"": ["x", "y z"],
+            "declare source+='(x)'": ["o1", "x"],
+            "local source=\\(x\\ y\\)": ["x", "y"],
+            # export and readonly keep the string, as Bash does.
+            "export source='(https://e/x b)'": ["(https://e/x b)"],
+            "declare source=' (x)'": [" (x)"],
+            "declare source[0]='(x)'": ["(x)"],
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(self.values(f"source=(o1)\n{line}\n"), {"source": expected})
+
+    def test_declare_finds_the_assignment_in_each_word_once_its_quotes_are_removed(self) -> None:
+        # Each value is what Bash 5.3 assigns, after source=(o1 o2).
+        cases = {
+            'declare "source[1]=x"': ["o1", "x"],
+            'declare source"[1]"=x': ["o1", "x"],
+            'declare "source[1"]=x': ["o1", "x"],
+            "declare source[1]=x\\ y": ["o1", "x y"],
+            'declare "source"=x': ["x", "o2"],
+            'declare sour"ce=(x y)"': ["x", "y"],
+            "export 'source+=x'": ["o1x", "o2"],
+            'declare "source=x" "source[1]=y"': ["x", "y"],
+            "declare source='(x y)' \"source=(q)\"": ["q"],
+            "declare s'ource'[1]=x": ["o1", "x"],
+            'declare source"="x': ["x", "o2"],
+            "declare -a so\\urce='(x y)'": ["x", "y"],
+            # A wrapper or quotes do not hide declare, as Bash runs it all the same.
+            "builtin declare -a source='(x y)'": ["x", "y"],
+            "command -p declare 'source[1]=z'": ["o1", "z"],
+            "builtin -- declare source=x": ["x", "o2"],
+            "'declare' -a source='(x y)'": ["x", "y"],
+            "d\\eclare source=x": ["x", "o2"],
+            "builtin echo source=x": ["o1", "o2"],
+            "time -- declare source=x": ["x", "o2"],
+            "time -p -- declare source=x": ["x", "o2"],
+            "time -- source=x": ["x", "o2"],
+            "time -p -p declare source=x": ["o1", "o2"],
+            "time -- -p declare source=x": ["o1", "o2"],
+            # Bash rejects these, so the array is left as it was.
+            "export source[1]=x": ["o1", "o2"],
+            "readonly 'source[1]=x'": ["o1", "o2"],
+            "declare source[ 1 ]=x": ["o1", "o2"],
+            "declare source[1]=(x)": ["o1", "o2"],
+            # Bash takes these for commands, not assignments.
+            'true; "source"=x': ["o1", "o2"],
+            'true; source"[1]"=x': ["o1", "o2"],
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(self.values(f"source=(o1 o2)\n{line}\n"), {"source": expected})
+
+    def test_subscript_where_a_command_starts_runs_to_its_matching_bracket(self) -> None:
+        # Bash reads ``x[`` up to its ``]``, blanks and operators included; a declare argument ends at a blank.
+        cases = {
+            "true; x[ ; source=(a)": {},
+            "b=1 x[ ; source=(a)": {},
+            "true; x[ ; source=(a) ]=1": {},
+            "x[ a ]b ; source=(a)": {"source": ["a"]},
+            "true; x[ a ]=1 ; source=(a)": {"source": ["a"]},
+            "declare x[ ; source=(a)": {"source": ["a"]},
+            "declare source[ ; source=(a) ]=x": {"source": ["a"]},
+            "echo x[ ; source=(a)": {"source": ["a"]},
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(self.values(f"{line}\n"), expected)
+
+    def test_long_lines_of_assignments_and_subscripts_are_read_in_linear_time(self) -> None:
+        units = [";x[ ", "declare x[ ", "x[ ", ";x[ ] ", ";source=(a) ", "declare source[1]=a "]
+        start = time.perf_counter()
+        for unit in units:
+            collect_arrays_from_text("true; source=(a)\n" + unit * 20000, reader=ArrayReader.BASH_COMMANDS)
+
+        # Quadratic reading took over 30 s for one of them.
+        self.assertLess(time.perf_counter() - start, 5)
+
+    def test_string_value_never_opens_an_array_on_the_next_lines(self) -> None:
+        text = "declare source=\"(a 'b)\"\nsource[0]=https://e/x\n"
+
+        self.assertEqual(self.values(text)["source"][0], "https://e/x")
+
+    def test_words_that_are_not_assignments_are_not_read(self) -> None:
+        lines = [
+            "echo source=(a)", "echo source=a", "make depends=a", "echo 'x; source=(a)'",
+            'msg "true; source[0]=a"', "# true; source=(a)", "x=$(source=(a))", "x=`source=(a)`",
+            "x=${y:-source=(a)}", "_source=(a)", "mysource=(a)", "source[0]=(a)", "declare -f source",
+            "echo \\; source=(a)",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertEqual(self.values(f"{line}\n"), {})
+
+    def test_subshells_and_pipelines_are_read_though_bash_assigns_there_apart(self) -> None:
+        for line in ("( source=(a) )", "true | source=(a)"):
+            with self.subTest(line=line):
+                self.assertEqual(self.values(line), {"source": ["a"]})
+
+    def test_array_readers_add_the_command_reader_only_for_such_a_form(self) -> None:
+        with_form = [
+            "true; source=(a)", "declare -a depends=(a)", "sha256sums[0]=SKIP", "x\n  b=1 source=(a)",
+            "+true; source=(a)", "declare s'ource'[1]=x", "+declare -a \"source\"='(x)'", "declare sha256su'ms[0]'=SKIP",
+            "declare so\\urce=x",
+        ]
+        for text in with_form:
+            with self.subTest(text=text):
+                self.assertEqual(array_readers(text), (*ARRAY_READERS, ArrayReader.BASH_COMMANDS))
+        without = [
+            "source=(a)\n  depends+=(b)", '  for f in "${source[@]}"; do :; done', "+source=(a)\n-depends=(b)",
+            " sha256sums=(x)", "_source=(a)", "n=${#source[@]}", "source_x86_64=(a)",
+        ]
+        for text in without:
+            with self.subTest(text=text):
+                self.assertEqual(array_readers(text), ARRAY_READERS)
 
 
 class PhysicalLinesTests(unittest.TestCase):

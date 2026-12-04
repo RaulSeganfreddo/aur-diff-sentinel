@@ -22,7 +22,7 @@ from aur_diff_sentinel.cache import (
 from aur_diff_sentinel.metadata_diff import analyze_metadata_tree_changes
 from aur_diff_sentinel.models import Finding
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
-from aur_diff_sentinel.pkgbuild_syntax import ARRAY_READERS, ArrayReader
+from aur_diff_sentinel.pkgbuild_syntax import ArrayReader, array_readers
 from aur_diff_sentinel.provider import AurUpdate, is_aur_package, installed_version
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.unified_diff import iter_diff_files
@@ -322,7 +322,7 @@ def _review_metadata_changes(
         old_texts = _old_texts_from_baseline_dir(diff_text, cache.baseline_dir(package))
         array_diff_texts: dict[ArrayReader, str] = {}
         effective_arrays: dict[ArrayReader, tuple[DiffArrays, ...]] = {}
-        for reader in ARRAY_READERS:
+        for reader in array_readers(*old_texts.values(), *new_texts.values()):
             array_diff_text, array_errors = array_context_diff(
                 diff_text, old_texts, new_texts, reader=reader
             )

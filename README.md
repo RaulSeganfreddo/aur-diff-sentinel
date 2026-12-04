@@ -201,12 +201,19 @@ analysis. Manual review is still required.
   dependencies removed from it.
 - Arrays are read twice, line by line with simple quoting and as a whole with
   Bash quoting, comments, line continuations and `[index]=` elements, and the
-  findings of both readings are reported. Bash computes a subscript that is not
-  a decimal number, such as `[i]=`, when the `PKGBUILD` runs: such an array is
-  read in file order and reported as `array-subscript-unresolved` for manual
-  review. Neither reading sees shell state outside the arrays, such as an
-  array opener inside a string or text right after the closing parenthesis, and
-  when the readings disagree the same entry can be reported under two rules.
+  findings of both readings are reported. When a `PKGBUILD` assigns an array
+  other than at the start of a line (after `;`, `&&`, `then` or `{`, after
+  `declare`, `local` or `export`, or after another array on the same line) or
+  assigns a single element such as `source[0]=…`, a third reading also finds
+  those assignments, one line at a time, and its findings are added. No reading
+  sees an assignment inside `$(…)` or through `eval`, `printf -v`, `read -a`,
+  `mapfile`, a `for` loop, `${name:=…}` or a name reference, and a single
+  element is read only up to the end of its line. Bash computes a subscript that
+  is not a decimal number, such as `[i]=`, when the `PKGBUILD` runs: such an
+  array is read in file order and reported as `array-subscript-unresolved` for
+  manual review. No reading sees shell state outside the arrays, such as an
+  array opener inside a string or text glued to the closing parenthesis, and
+  when the readings disagree the same entry can be reported under several rules.
 - Checksum entries are compared by position, so an entry inserted before an
   existing `SKIP` reports that `SKIP` as added. Each `SKIP` is also matched to
   the source it now covers, so the same change can be reported on two lines,

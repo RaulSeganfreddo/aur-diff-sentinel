@@ -11,7 +11,7 @@ from aur_diff_sentinel.metadata_diff import find_added_metadata_files
 from aur_diff_sentinel.models import Finding, merge_array_findings
 from aur_diff_sentinel.pkgbuild_analysis import find_unresolved_subscripts
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays, collect_diff_arrays
-from aur_diff_sentinel.pkgbuild_syntax import ARRAY_READERS, ArrayReader
+from aur_diff_sentinel.pkgbuild_syntax import ArrayReader, array_readers
 from aur_diff_sentinel.source_checksum_diff import (
     compare_source_urls,
     dedupe_srcinfo_source_findings,
@@ -55,11 +55,13 @@ def analyze_source_diff(
     The array rules run once per array reader and the findings are united: a
     PKGBUILD can open an array inside a string and so desynchronise any single
     reading, and the legacy reading's findings must never be lost to the more
-    faithful one (or the other way round).
+    faithful one (or the other way round). ``BASH_COMMANDS`` runs when
+    ``array_readers`` asks for it on ``text`` or a view was built with it.
     """
     findings: list[Finding] = find_added_metadata_files(text)
     array_findings: list[Finding] | None = None
-    for reader in ARRAY_READERS:
+    wanted = {*array_readers(text), *(array_texts or {}), *(effective_arrays or {})}
+    for reader in (reader for reader in ArrayReader if reader in wanted):
         array_text = array_texts.get(reader) if array_texts else None
         reader_findings = _array_findings(text, is_aur_package, reader, partial=array_text is None)
         if array_text is not None:

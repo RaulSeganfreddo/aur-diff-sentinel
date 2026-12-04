@@ -2318,6 +2318,87 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
             for line, name in ((5, "a"), (6, "b"), (7, "c"))
         ])
 
+    GOOD_URL = "https://good.example.org/a.tar.gz"
+    EVIL_URL = "https://evil.example.net/a.tar.gz"
+
+    def command_pkgbuild(self, *extra: str, sources: str = f"'{GOOD_URL}'", sums: str = "'aaa'") -> str:
+        """One source on line 4, its checksum on 5, depends on 6, then ``extra`` from line 7."""
+        return "\n".join([
+            "pkgname=x", "pkgver=1", "pkgrel=1", f"source=({sources})", f"sha256sums=({sums})",
+            "depends=('glibc')", *extra, "",
+        ])
+
+    def test_array_assigned_where_a_command_starts_is_compared(self) -> None:
+        evil = f"('{self.EVIL_URL}')"
+        forms = [
+            f"declare -a source={evil}", f"typeset -g -- source={evil}", f"local source={evil}",
+            f"export source={evil}", f"readonly source={evil}", f"true; source={evil}", f"true && source={evil}",
+            f"b=1 source={evil}", f">&2 source={evil}", f"if true; then source={evil}; fi",
+            f"_f() {{ source={evil}; }}", f"source[0]='{self.EVIL_URL}'", f"true; source={self.EVIL_URL}",
+            f"declare source='({self.EVIL_URL})'", f'declare "source[0]={self.EVIL_URL}"',
+            f"declare s'ource'[0]={self.EVIL_URL}", f"builtin declare -a source='({self.EVIL_URL})'",
+        ]
+        for form in forms:
+            with self.subTest(form=form):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                results = self.results(self.command_pkgbuild(), self.command_pkgbuild(form))
+                added = ("source-url-added", "MEDIUM", 7, None, self.EVIL_URL)
+                self.assertEqual(results["--diff"], [added])
+                self.assertEqual(results["updates"], [
+                    ("source-domain-changed", "HIGH", 7, self.GOOD_URL, self.EVIL_URL), added,
+                ])
+
+    def test_skip_assigned_where_a_command_starts_is_reported(self) -> None:
+        forms = [
+            "sha256sums[0]=SKIP", "true; sha256sums=('SKIP')", "declare sha256sums[0]=SKIP sha256sums=('aaa')",
+            "declare sha256su'ms[0]'=SKIP",
+        ]
+        for form in forms:
+            with self.subTest(form=form):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                self.assert_both_modes(self.command_pkgbuild(), self.command_pkgbuild(form), [
+                    ("checksum-skip-added", "HIGH", 7, "aaa", "SKIP"),
+                ], prefixes=("checksum-",))
+
+    def test_skip_assigned_to_one_element_is_compared_with_the_entry_it_replaces(self) -> None:
+        # Element 0 already skips a git source: the new SKIP lands on the tarball's checksum.
+        old = self.command_pkgbuild(sources=f"'git+https://good.example.org/y.git' '{self.GOOD_URL}'", sums="'SKIP' 'bbb'")
+        new = old.replace("depends=('glibc')\n", "depends=('glibc')\nsha256sums[1]=SKIP\n")
+
+        self.assert_both_modes(old, new, [("checksum-skip-added", "HIGH", 7, "bbb", "SKIP")], prefixes=("checksum-",))
+
+    def test_skip_assigned_after_the_parenthesis_closing_another_array_is_reported(self) -> None:
+        old = "pkgname=x\nsource=(\n  'https://good.example.org/a.tar.gz'\n)\nsha256sums=('aaa')\n"
+        new = old.replace("\n)\n", "\n) ; sha256sums=('SKIP')\n")
+
+        self.assert_both_modes(old, new, [("checksum-skip-added", "HIGH", 4, "aaa", "SKIP")], prefixes=("checksum-",))
+
+    def test_dependency_added_where_a_command_starts_is_reported(self) -> None:
+        new = self.command_pkgbuild("[[ -n $x ]] && depends+=('evil-dep')")
+
+        self.assert_both_modes(self.command_pkgbuild(), new, [("dependency-added", "LOW", 7, None, "evil-dep")])
+
+    def test_text_that_bash_does_not_assign_adds_no_array_finding(self) -> None:
+        lines = [
+            f'msg "true; source=({self.EVIL_URL})"', f"echo source={self.EVIL_URL}", f"x=$(source=({self.EVIL_URL}))",
+            f"# true; source=({self.EVIL_URL})", "make depends=evil-dep sha256sums=SKIP",
+            # export keeps the string, which is no URL, and rejects a subscript.
+            f"export source='({self.EVIL_URL})'", f"export source[0]={self.EVIL_URL}",
+            # Bash reads the rest of the line into the subscript left open.
+            f"true; x[ ; source=({self.EVIL_URL})",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                self.assert_both_modes(self.command_pkgbuild(), self.command_pkgbuild(line), [],
+                                       prefixes=(*self.RULE_PREFIXES, "checksum-"))
+
+    def test_unchanged_command_assignments_add_no_finding_to_a_version_bump(self) -> None:
+        extra = ("[[ $CARCH == x86_64 ]] && depends+=('lib32-glibc')", "declare -a _patches=('a.patch')")
+        new = self.command_pkgbuild(*extra).replace("pkgver=1", "pkgver=2")
+
+        self.assert_both_modes(self.command_pkgbuild(*extra), new, [], prefixes=(*self.RULE_PREFIXES, "checksum-"))
+
 
 class LookalikePkgbuildUpdateReviewTests(TempRootTestCase):
     """A file named like ``PKGBUILD x`` must not mix into the real PKGBUILD state."""

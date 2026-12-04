@@ -124,13 +124,7 @@ def _feed(
     changed_arrays: list[ParsedArray],
     state_arrays: list[ParsedArray],
 ) -> None:
-    array = collector.feed(
-        content,
-        line_number=line_number,
-        filename=filename,
-        changed=changed,
-    )
-    if array is not None:
+    for array in collector.feed(content, line_number=line_number, filename=filename, changed=changed):
         _keep(array, changed_arrays, state_arrays)
 
 

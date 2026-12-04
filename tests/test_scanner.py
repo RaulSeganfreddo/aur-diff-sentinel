@@ -168,6 +168,42 @@ class ScannerTests(unittest.TestCase):
 
         self.assertNotIn("array-subscript-unresolved", [f.rule_id for f in scan_text(text)])
 
+    def test_assignments_where_a_command_starts_are_scanned(self) -> None:
+        text = lines(
+            "source=('https://example.org/a.tar.gz' 'b.patch')",
+            "sha256sums=('abc' 'def')",
+            "true; sha256sums[1]=SKIP",
+            "declare -a b2sums=('SKIP' 'aaa')",
+            "[[ -n $x ]] && md5sums[i]=abc",
+        )
+
+        self.assertEqual(
+            sorted(
+                (f.rule_id, f.severity, f.line_number)
+                for f in scan_text(text)
+                if f.rule_id in {"checksum-skip", "array-subscript-unresolved"}
+            ),
+            [
+                ("array-subscript-unresolved", Severity.MEDIUM, 5),
+                ("checksum-skip", Severity.HIGH, 3),
+                ("checksum-skip", Severity.HIGH, 4),
+            ],
+        )
+
+    def test_text_that_bash_does_not_assign_is_not_scanned_as_an_array(self) -> None:
+        text = lines(
+            "source=('https://example.org/a.tar.gz')",
+            "sha256sums=('abc')",
+            "echo 'true; sha256sums=(SKIP)'",
+            'msg "sha256sums[0]=SKIP"',
+            "make sha256sums=SKIP md5sums[i]=x",
+        )
+
+        self.assertEqual(
+            [f.rule_id for f in scan_text(text) if f.rule_id in {"checksum-skip", "array-subscript-unresolved"}],
+            [],
+        )
+
     def test_skipped_checksum_is_reported_once_for_an_ordinary_pkgbuild(self) -> None:
         text = lines(
             "source=('https://example.org/a.tar.gz' 'b.patch')",

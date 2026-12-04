@@ -10,14 +10,17 @@ from urllib.parse import ParseResult, urlparse
 
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-ARRAY_START_RE = re.compile(
-    r"^\s*(source(?:_[a-z0-9_]+)?|depends(?:_[a-z0-9_]+)?|"
+_ARRAY_NAMES = (
+    r"source(?:_[a-z0-9_]+)?|depends(?:_[a-z0-9_]+)?|"
     r"makedepends(?:_[a-z0-9_]+)?|checkdepends(?:_[a-z0-9_]+)?|"
     r"optdepends(?:_[a-z0-9_]+)?|"
-    r"(?:md5|sha1|sha224|sha256|sha384|sha512|b2)sums(?:_[a-z0-9_]+)?)"
-    r"\s*(\+?=)\s*(.*)$",
-    re.IGNORECASE,
+    r"(?:md5|sha1|sha224|sha256|sha384|sha512|b2)sums(?:_[a-z0-9_]+)?"
 )
+ARRAY_START_RE = re.compile(rf"^\s*({_ARRAY_NAMES})\s*(\+?=)\s*(.*)$", re.IGNORECASE)
+_ARRAY_NAME_RE = re.compile(_ARRAY_NAMES, re.IGNORECASE)
+# An array name followed by a subscript or an assignment operator, outside a ``${...}`` or ``$name``.
+_QUOTE_CHARS_RE = re.compile(r"[\\'\"]")
+_ARRAY_NAME_USE_RE = re.compile(rf"(?<![\w${{#!])(?:{_ARRAY_NAMES})(\[|\+?=)", re.IGNORECASE)
 SOURCE_ARRAY_RE = re.compile(r"^source(?P<suffix>_[a-z0-9_]+)?$", re.IGNORECASE)
 DEPENDENCY_ARRAY_RE = re.compile(
     r"^(?P<group>depends|makedepends|checkdepends|optdepends)(?P<suffix>_[a-z0-9_]+)?$",
@@ -51,13 +54,48 @@ class ArrayReader(Enum):
     ``LEGACY`` reads each line on its own: quotes never continue onto the next
     line, a backslash escapes everywhere and ``#`` is an ordinary character.
     ``BASH`` follows Bash (see ``scan_array_line``). ``LEGACY`` is the default.
+    Both read only assignments at the start of a line.
+
+    ``BASH_COMMANDS`` reads arrays as ``BASH`` does, but finds assignments
+    wherever a line starts a command (see ``_command_assignments``): after
+    ``;``, ``&&``, ``if`` or ``{``, after other assignments and after
+    ``declare`` and its kin, including after the ``)`` that closes another
+    array. ``name[i]=value`` is read as ``name+=([i]=value)``, and
+    ``name=value`` as ``name+=([0]=value)``, as Bash assigns them to an array.
+    A command inside ``( )`` or a pipeline is read too, though Bash runs it in
+    a subshell. Callers add it only when ``array_readers`` finds such a form.
     """
 
     LEGACY = "legacy"
     BASH = "bash"
+    BASH_COMMANDS = "bash-commands"
 
 
 ARRAY_READERS = (ArrayReader.LEGACY, ArrayReader.BASH)
+
+
+def array_readers(*texts: str) -> tuple[ArrayReader, ...]:
+    """Return the readers for ``texts``: ``ARRAY_READERS``, plus ``BASH_COMMANDS`` when it may read more.
+
+    That is when an array name is followed by a subscript, or by ``=`` or
+    ``+=`` after other text on its line (a diff line's ``+``, ``-`` or space
+    aside). Elsewhere ``BASH_COMMANDS`` finds only the assignments ``BASH``
+    reads, so it is left out to keep the cost of ordinary files.
+    """
+    # A declare argument names its array once quotes are removed, as in ``s'ource'=x``.
+    if any(_has_command_form(text) or _has_command_form(_QUOTE_CHARS_RE.sub("", text)) for text in texts):
+        return (*ARRAY_READERS, ArrayReader.BASH_COMMANDS)
+    return ARRAY_READERS
+
+
+def _has_command_form(text: str) -> bool:
+    for match in _ARRAY_NAME_USE_RE.finditer(text):
+        if match.group(1) == "[":
+            return True
+        prefix = text[text.rfind("\n", 0, match.start()) + 1 : match.start()]
+        if prefix[1:].strip() if prefix[:1] in "+- " else prefix.strip():
+            return True
+    return False
 # Unquoted characters after which a ``#`` starts a word, and so a comment.
 _WORD_BREAKS = frozenset(" \t|&;(<>")
 # Unquoted characters that end a word of an array.
@@ -136,6 +174,8 @@ class _ArrayBlock:
     next_state: LineState = LINE_START
     reader: ArrayReader = ArrayReader.LEGACY
     partial: bool = False
+    # The first line from the value's ``(``, when the assignment does not start the line.
+    first_text: str | None = None
 
 
 class ArrayCollector:
@@ -143,6 +183,8 @@ class ArrayCollector:
         self.sign = sign
         self.reader = reader
         self.active: _ArrayBlock | None = None
+        # How the line goes on after the active array closes (``BASH_COMMANDS`` only).
+        self._resume = _CommandMode.COMMAND
 
     def reset(self) -> None:
         self.active = None
@@ -154,22 +196,61 @@ class ArrayCollector:
         line_number: int,
         filename: str | None,
         changed: bool,
-    ) -> ParsedArray | None:
+    ) -> list[ParsedArray]:
+        """Read one more line and return the arrays it completes (several only with ``BASH_COMMANDS``)."""
+        arrays: list[ParsedArray] = []
+        start, mode = 0, _CommandMode.COMMAND
         if self.active is not None:
             state = self.active.next_state
             self.active.lines.append((line_number, content, state))
             self.active.changed |= changed
             closing, self.active.next_state = _scan_line(content, state, self.reader)
-            if closing is not None:
-                return self._finish()
-            return None
+            if closing is None:
+                return arrays
+            arrays.append(self._finish())
+            if self.reader is not ArrayReader.BASH_COMMANDS:
+                return arrays
+            # Text right after the ``)`` stays in the assignment's word, as Bash reads it.
+            start, mode = max(_word_end(content, closing + 1)[0], closing + 1), self._resume
+        elif self.reader is not ArrayReader.BASH_COMMANDS:
+            array = self._feed_line_start(content, line_number, filename, changed)
+            return [] if array is None else [array]
 
+        for assignment in _command_assignments(content, start, mode):
+            if not assignment.compound:
+                arrays.append(
+                    _element_array(assignment, line_number, content, filename=filename, sign=self.sign, changed=changed)
+                )
+                continue
+            block = self._block(assignment.name, assignment.operator, line_number, content, filename, changed)
+            block.first_text = assignment.text
+            closing, block.next_state = _scan_line(assignment.text, LINE_START, self.reader)
+            if closing is None and not assignment.whole:
+                self.active, self._resume = block, assignment.mode
+                break
+            arrays.append(_parsed_array(block))
+        return arrays
+
+    def _feed_line_start(
+        self, content: str, line_number: int, filename: str | None, changed: bool
+    ) -> ParsedArray | None:
         match = ARRAY_START_RE.match(content)
         if match is None:
             return None
-        block = _ArrayBlock(
-            name=match.group(1),
-            operator=match.group(2),
+        block = self._block(match.group(1), match.group(2), line_number, content, filename, changed)
+        rest = match.group(3)
+        closing, block.next_state = _scan_line(rest, LINE_START, self.reader)
+        if "(" in rest and closing is None:
+            self.active = block
+            return None
+        return _parsed_array(block)
+
+    def _block(
+        self, name: str, operator: str, line_number: int, content: str, filename: str | None, changed: bool
+    ) -> _ArrayBlock:
+        return _ArrayBlock(
+            name=name,
+            operator=operator,
             filename=filename,
             line_number=line_number,
             line_content=content,
@@ -178,12 +259,6 @@ class ArrayCollector:
             changed=changed,
             reader=self.reader,
         )
-        rest = match.group(3)
-        closing, block.next_state = _scan_line(rest, LINE_START, self.reader)
-        if "(" in rest and closing is None:
-            self.active = block
-            return None
-        return _parsed_array(block)
 
     def flush(self) -> ParsedArray | None:
         """Return the array still open, read up to the last line fed, and reset.
@@ -241,14 +316,7 @@ def collect_arrays_from_text(
     collector = ArrayCollector(sign=sign, reader=reader)
     arrays: list[ParsedArray] = []
     for line_number, content in enumerate(physical_lines(text), start=1):
-        array = collector.feed(
-            content,
-            line_number=line_number,
-            filename=filename,
-            changed=True,
-        )
-        if array is not None:
-            arrays.append(array)
+        arrays.extend(collector.feed(content, line_number=line_number, filename=filename, changed=True))
     return arrays
 
 
@@ -358,7 +426,7 @@ def _bash_array_values(assignments: Iterable[Iterable[ArrayElement]]) -> tuple[l
 
 
 def _parsed_array(block: _ArrayBlock) -> ParsedArray:
-    words = _bash_array_words(block) if block.reader is ArrayReader.BASH else _legacy_array_words(block)
+    words = _legacy_array_words(block) if block.reader is ArrayReader.LEGACY else _bash_array_words(block)
     values = [
         ArrayValue(
             name=block.name,
@@ -534,14 +602,14 @@ def _array_word(text: str, line: tuple[int, str], assignment: _Assignment | None
     return _Word(text, *line)
 
 
-def _subscript_end(text: str) -> int | None:
-    """Return the index of the ``]`` that closes the ``[`` starting ``text``, as Bash's ``skipsubscript``.
+def _subscript_end(text: str, start: int = 0) -> int | None:
+    """Return the index of the ``]`` that closes the ``[`` at ``start``, as Bash's ``skipsubscript``.
 
     Brackets nest, a backslash escapes the next character, and quotes are
     skipped to their end (to the end of the text when left open).
     """
     depth = 0
-    index = 0
+    index = start
     while index < len(text):
         char = text[index]
         if char == "\\":
@@ -572,14 +640,361 @@ def _array_chars(block: _ArrayBlock) -> Iterator[tuple[str, tuple[int, str]]]:
     for position, (line_number, content, _state) in enumerate(block.lines):
         text = content
         if position == 0:
-            assignment = ARRAY_START_RE.match(content)
-            text = assignment.group(3) if assignment else content
+            if block.first_text is not None:
+                text = block.first_text
+            else:
+                assignment = ARRAY_START_RE.match(content)
+                text = assignment.group(3) if assignment else content
             if text.startswith("("):
                 text = text[1:]
         line = (line_number, content)
         for char in text:
             yield char, line
         yield "\n", line
+
+
+class _CommandMode(Enum):
+    """What the next word of a line can be, for ``_command_assignments``."""
+
+    COMMAND = "command"  # an assignment, a keyword or the command name
+    DECLARATION = "declaration"  # an argument of ``declare``, ``typeset`` or ``local``, which may be an assignment
+    EXPORT = "export"  # an argument of ``export`` or ``readonly``, which may be an assignment but to no element
+    ARGUMENTS = "arguments"  # an argument of any other command
+
+
+class _CommandAssignment(NamedTuple):
+    """An assignment to an array name, found by ``_command_assignments``."""
+
+    name: str
+    operator: str
+    mode: _CommandMode  # the mode the line goes on in after the assignment
+    compound: bool
+    # A compound value: the line from its ``(``. Otherwise the single value, quotes removed.
+    text: str
+    subscript: str = "0"
+    # A compound value read from a string: it never goes on to the next line.
+    whole: bool = False
+
+
+# Those that read a value such as ``'(a b)'`` of an array as a compound one, then the others.
+_DECLARATION_BUILTINS = {
+    "declare": _CommandMode.DECLARATION,
+    "typeset": _CommandMode.DECLARATION,
+    "local": _CommandMode.DECLARATION,
+    "export": _CommandMode.EXPORT,
+    "readonly": _CommandMode.EXPORT,
+}
+# Words after which a command can start.
+_COMMAND_KEYWORDS = frozenset({"!", "{", "}", "if", "then", "else", "elif", "do", "while", "until", "time"})
+# Builtins that run the command in their arguments, as ``builtin declare``.
+_COMMAND_WRAPPERS = frozenset({"builtin", "command"})
+_COMMAND_BLANKS = frozenset(" \t\r")
+_COMMAND_OPERATORS = frozenset(";&|()")
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_REDIRECTION_RE = re.compile(r"[0-9]*(?:&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)-?")
+
+
+def _command_assignments(content: str, index: int, mode: _CommandMode) -> Iterator[_CommandAssignment]:
+    """Yield the assignments to array names that start a command in ``content`` from ``index``.
+
+    The line is split into words and operators with Bash quoting, and only
+    this line is seen: it starts a new command. After ``;``, ``&``, ``|``,
+    ``(`` or ``)``, a keyword such as ``then`` or ``{``, or an assignment, a
+    word can be an assignment; after ``declare``, ``typeset``, ``local``,
+    ``export`` or ``readonly`` every word can. A redirection keeps the mode.
+    ``$(...)``, ``${...}`` and backquotes are part of their word and are not
+    read inside, as Bash runs them apart. A compound value ends the search
+    when the line does not close it; the caller reads it on. A
+    ``name[i]=(...)`` is skipped, as Bash rejects it. Where a command starts,
+    ``name[`` opens a subscript up to its matching ``]``, blanks included: one
+    the line does not close ends the search, as Bash reads on into it.
+
+    The arguments of ``declare`` and its kin are split into words, and each is
+    an assignment once its quotes are removed (``"source[1]=x"``), as Bash
+    finds it when the builtin runs; only an unquoted ``name=(`` opens a
+    compound value. Bash assigns compound values while it expands the
+    arguments, before the others, so within such a command the other
+    assignments are yielded after them. One the line leaves in a compound
+    value still open is yielded before it: its value is read all the same.
+    ``declare``, ``typeset`` and ``local`` also read a value that is ``(...)``
+    once its quotes are removed as a compound one, when the variable is an
+    array (an array name is taken to be one); ``export`` and ``readonly``
+    reject a subscript.
+    """
+    length = len(content)
+    # ``time`` or its ``-p`` just before, which may be followed by ``-p`` (after ``time``) and ``--``.
+    after_time = ""
+    after_wrapper = False
+    deferred: list[_CommandAssignment] = []
+    while index < length:
+        char = content[index]
+        if char in _COMMAND_BLANKS:
+            index += 1
+            continue
+        if redirection := _REDIRECTION_RE.match(content, index):
+            index = redirection.end()
+            while index < length and content[index] in _COMMAND_BLANKS:
+                index += 1
+            index = max(_word_end(content, index)[0], index)
+            continue
+        if char in _COMMAND_OPERATORS:
+            yield from deferred
+            deferred.clear()
+            mode = _CommandMode.COMMAND
+            index += 1
+            continue
+        if char == "#":
+            break
+        if mode is _CommandMode.ARGUMENTS:
+            assignment = None
+        elif mode is _CommandMode.COMMAND:
+            name_match = _IDENTIFIER_RE.match(content, index)
+            if name_match is not None and content.startswith("[", name_match.end()):
+                closing = _subscript_end(content, name_match.end())
+                if closing is None:
+                    # Bash reads the rest of the line, and more, as the subscript.
+                    break
+                if not content.startswith(("=", "+="), closing + 1):
+                    # Not an assignment: Bash's word goes on after the subscript, blanks and all.
+                    index = max(_word_end(content, closing + 1)[0], closing + 1)
+                    mode, after_time = _CommandMode.ARGUMENTS, ""
+                    continue
+            assignment = _assignment_word(content, index)
+        else:
+            # Bash splits the arguments of declare into words, then finds the
+            # assignment in each once its quotes are removed. Only an unquoted
+            # ``name=(`` is a compound value.
+            end, open_quote = _word_end(content, index)
+            word = content[index:end]
+            assignment = _assignment_word(word, 0)
+            if assignment is not None and assignment[3] == len(word) and content.startswith("(", end):
+                assignment = (*assignment[:3], end)
+            else:
+                index = max(end, index + 1)
+                word = _remove_quotes(word + open_quote)
+                if (found := _assignment_word(word, 0)) is not None:
+                    name, subscript, operator, value_start = found
+                    reparsing = mode is _CommandMode.DECLARATION
+                    # export and readonly reject a subscript.
+                    if _ARRAY_NAME_RE.fullmatch(name) and (subscript is None or reparsing):
+                        deferred.append(
+                            _element_assignment(name, subscript, operator, mode, word[value_start:], reparsing=reparsing)
+                        )
+                continue
+        if assignment is not None:
+            name, subscript, operator, value_start = assignment
+            tracked = _ARRAY_NAME_RE.fullmatch(name) is not None
+            if content.startswith("(", value_start):
+                closing = _compound_end(content, value_start)
+                if closing is None:
+                    # The caller stops at a compound value left open.
+                    yield from deferred
+                    deferred.clear()
+                    if tracked and subscript is None:
+                        yield _CommandAssignment(name, operator, mode, True, content[value_start:])
+                    return
+                if tracked and subscript is None:
+                    yield _CommandAssignment(name, operator, mode, True, content[value_start : closing + 1])
+                # Text right after the ``)`` stays in the assignment's word, as Bash reads it.
+                index = max(_word_end(content, closing + 1)[0], closing + 1)
+                continue
+            index, open_quote = _word_end(content, value_start)
+            if tracked:
+                text = _remove_quotes(content[value_start:index] + open_quote)
+                yield _element_assignment(name, subscript, operator, mode, text, reparsing=False)
+            continue
+        end = max(_word_end(content, index)[0], index + 1)
+        word = content[index:end]
+        if word in {"{", "}"}:
+            yield from deferred
+            deferred.clear()
+            mode = _CommandMode.COMMAND
+        elif mode is _CommandMode.COMMAND:
+            # Quotes do not hide a builtin's name, but they do a keyword's.
+            name = _remove_quotes(word)
+            time_option = (after_time == "time" and word == "-p") or (after_time != "" and word == "--")
+            if name in _DECLARATION_BUILTINS:
+                mode = _DECLARATION_BUILTINS[name]
+            elif name in _COMMAND_WRAPPERS or (after_wrapper and name.startswith("-")):
+                after_wrapper = True
+            elif word not in _COMMAND_KEYWORDS and not time_option:
+                mode = _CommandMode.ARGUMENTS
+            after_time = word if word == "time" or (time_option and word == "-p") else ""
+            after_wrapper = after_wrapper and mode is _CommandMode.COMMAND and name not in _COMMAND_KEYWORDS
+        index = end
+    yield from deferred
+
+
+def _compound_end(content: str, start: int) -> int | None:
+    """Return the index of the ``)`` that closes the compound value at ``start``, as ``scan_array_line``.
+
+    Growing windows of the line are read, so that many values on one long line
+    cost linear time: the first ``)`` found in a window is the one in the line.
+    """
+    size = 256
+    while True:
+        closing, _state = scan_array_line(content[start : start + size])
+        if closing is not None:
+            return start + closing
+        if start + size >= len(content):
+            return None
+        size *= 4
+
+
+def _element_assignment(
+    name: str, subscript: str | None, operator: str, mode: _CommandMode, text: str, *, reparsing: bool
+) -> _CommandAssignment:
+    """The assignment of ``text``, quotes removed, to ``name`` or one of its elements.
+
+    With ``reparsing`` (``declare`` and its kin) a value that is ``(...)`` is a compound one.
+    """
+    if reparsing and subscript is None and text.startswith("(") and text.endswith(")"):
+        return _CommandAssignment(name, operator, mode, True, text, whole=True)
+    return _CommandAssignment(name, operator, mode, False, text, "0" if subscript is None else subscript)
+
+
+def _assignment_word(content: str, index: int) -> tuple[str, str | None, str, int] | None:
+    """Read ``name=``, ``name+=``, ``name[subscript]=`` or ``name[subscript]+=`` at ``index``.
+
+    Returns the name, the subscript as written, ``=`` or ``+=`` and where the
+    value starts. The subscript runs to its matching ``]`` in ``content``.
+    """
+    match = _IDENTIFIER_RE.match(content, index)
+    if match is None:
+        return None
+    position = match.end()
+    subscript = None
+    if content.startswith("[", position):
+        closing = _subscript_end(content, position)
+        if closing is None:
+            return None
+        subscript = content[position + 1 : closing]
+        position = closing + 1
+    for operator in ("=", "+="):
+        if content.startswith(operator, position):
+            return match.group(), subscript, operator, position + len(operator)
+    return None
+
+
+def _word_end(content: str, index: int) -> tuple[int, str]:
+    """Return where the word starting at ``index`` ends, and the quote the end of the line leaves open."""
+    length = len(content)
+    while index < length:
+        char = content[index]
+        if char in _COMMAND_BLANKS or char in _COMMAND_OPERATORS or char in "<>":
+            return index, ""
+        if char == "\\":
+            index += 2
+        elif char in {"'", '"', "`"} or (char == "$" and content.startswith("'", index + 1)):
+            quote = content[index + 1] if char == "$" else char
+            # Only a plain single quote takes a backslash literally.
+            index = _quote_end(content, index + 1 + (char == "$"), quote, escapes=char != "'")
+            if index < 0:
+                return length, quote if quote != "`" else ""
+        elif char == "$" and content.startswith(("(", "{"), index + 1):
+            index = _group_end(content, index + 1)
+        else:
+            index += 1
+    return length, ""
+
+
+def _quote_end(content: str, index: int, quote: str, *, escapes: bool = True) -> int:
+    """Return the index after the ``quote`` that closes at or after ``index``, or -1."""
+    while index < len(content):
+        char = content[index]
+        if char == quote:
+            return index + 1
+        index += 2 if char == "\\" and escapes else 1
+    return -1
+
+
+def _group_end(content: str, index: int) -> int:
+    """Return the index after the bracket matching the ``(`` or ``{`` at ``index``, quotes skipped."""
+    opening = content[index]
+    closing = ")" if opening == "(" else "}"
+    depth = 0
+    while index < len(content):
+        char = content[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char in {"'", '"', "`"}:
+            index = _quote_end(content, index + 1, char, escapes=char != "'")
+            if index < 0:
+                return len(content)
+            continue
+        if char == opening:
+            depth += 1
+        elif char == closing:
+            depth -= 1
+            if not depth:
+                return index + 1
+        index += 1
+    return len(content)
+
+
+def _remove_quotes(word: str) -> str:
+    """Remove the quotes and backslashes of a word as Bash's quote removal does."""
+    chars: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(word):
+        char = word[index]
+        index += 1
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                chars.append(char)
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif char == "\\" and index < len(word) and word[index] in _DOUBLE_QUOTE_ESCAPES:
+                chars.append(word[index])
+                index += 1
+            else:
+                chars.append(char)
+        elif char == "\\":
+            if index < len(word):
+                chars.append(word[index])
+                index += 1
+        elif char in {"'", '"'}:
+            quote = char
+        else:
+            chars.append(char)
+    return "".join(chars)
+
+
+def _element_array(
+    assignment: _CommandAssignment,
+    line_number: int,
+    content: str,
+    *,
+    filename: str | None,
+    sign: str,
+    changed: bool,
+) -> ParsedArray:
+    """Return ``name[i]=value`` (or ``name=value``, at index 0) as the append ``name+=([i]=value)``.
+
+    ``name[i]+=value`` appends to the text of element ``i``, as ``name+=([i]+=value)``.
+    """
+    # The value keeps a literal index, so that it is compared with the entry it replaces.
+    literal = _DECIMAL_SUBSCRIPT_RE.fullmatch(assignment.subscript)
+    index = max(int(literal.group(1)), 0) if literal else 0
+    value = ArrayValue(assignment.name, assignment.text, index, line_number, content, filename, sign)
+    element = ArrayElement(value, assignment.subscript, assignment.operator == "+=")
+    return ParsedArray(
+        name=assignment.name,
+        operator="+=",
+        filename=filename,
+        line_number=line_number,
+        line_content=content,
+        values=(value,),
+        sign=sign,
+        changed=changed,
+        end_line_number=line_number,
+        elements=(element,),
+    )
 
 
 def filename_from_diff_header(line: str) -> str | None:
