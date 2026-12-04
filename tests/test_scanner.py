@@ -1867,6 +1867,23 @@ class ScannerTests(unittest.TestCase):
             [5, 6],
         )
 
+    def test_checksum_skip_is_not_hidden_by_arrays_spelled_in_another_case(self) -> None:
+        # makepkg reads sha256sums_x86_64 and source_x86_64 as spelled; the
+        # decoys must neither hide the SKIP nor make its source look like VCS.
+        cases = {
+            "checksums": "sha256sums_X86_64=('0123')",
+            "sources": "source_X86_64=('git+https://example.com/repo.git')",
+        }
+        for name, decoy in cases.items():
+            with self.subTest(name=name):
+                text = "\n".join([
+                    "source_x86_64=('https://example.com/a.tar.gz')",
+                    "sha256sums_x86_64=('SKIP')",
+                    decoy,
+                ])
+                skips = findings_with(scan_text(text), "checksum-skip")
+                self.assertEqual([(f.line_number, f.severity) for f in skips], [(2, Severity.HIGH)])
+
     def test_dropping_the_strongest_checksum_array_is_reported_as_weakening(self) -> None:
         sha256 = "0" * 64
         md5 = "1" * 32

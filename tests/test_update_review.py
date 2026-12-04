@@ -3,10 +3,16 @@ from __future__ import annotations
 import subprocess
 import tempfile
 import time
+from difflib import SequenceMatcher
 from pathlib import Path
 from unittest.mock import patch
 
-from aur_diff_sentinel.array_context_diff import array_context_diff, effective_array_changes
+from aur_diff_sentinel.array_context_diff import (
+    _aligned_entries,
+    array_context_diff,
+    effective_array_changes,
+    forget_aligned_texts,
+)
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
     AurCache,
@@ -16,6 +22,7 @@ from aur_diff_sentinel.cache import (
     unified_diff_dirs,
 )
 from aur_diff_sentinel.models import Severity
+from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
 from aur_diff_sentinel.provider import AurUpdate
 from aur_diff_sentinel.report import format_update_review
 from aur_diff_sentinel.scanner import scan_diff_text
@@ -1862,6 +1869,27 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         self.assertNotIn("optdepends=(", extended)
         self.assertNotIn("unused()", extended)
 
+    def test_array_context_diff_compares_a_file_pair_once_for_all_readers(self) -> None:
+        old = self.pkgbuild("1.0")
+        new = self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 4, "'x.tar.gz'"))
+        old_dir, new_dir = self.root / "old", self.root / "new"
+        for directory, text in ((old_dir, old), (new_dir, new)):
+            directory.mkdir()
+            (directory / "PKGBUILD").write_text(text, encoding="utf-8")
+        plain, _errors = unified_diff_dirs(old_dir, new_dir)
+        _aligned_entries.cache_clear()
+
+        with patch("aur_diff_sentinel.array_context_diff.SequenceMatcher", wraps=SequenceMatcher) as matcher:
+            views = [
+                array_context_diff(plain, {"PKGBUILD": old}, {"PKGBUILD": new}, reader=reader)
+                for reader in ArrayReader
+            ]
+
+        self.assertEqual(matcher.call_count, 1)
+        self.assertTrue(all(errors == [] and text is not None for text, errors in views))
+        forget_aligned_texts()
+        self.assertEqual(_aligned_entries.cache_info().currsize, 0)
+
     def test_array_context_diff_reports_missing_text_instead_of_dropping_it(self) -> None:
         old = self.pkgbuild("1.0")
         new = self.pkgbuild("1.1")
@@ -2438,6 +2466,95 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
         self.assertEqual(results["--diff"], [added])
         self.assertEqual(results["updates"], [("source-domain-changed", "HIGH", 7, self.GOOD_URL, self.EVIL_URL), added])
 
+
+    CHECKSUM_PREFIXES = ("source-", "checksum-")
+
+    def test_suffix_in_another_case_does_not_hide_an_inherited_skip(self) -> None:
+        # makepkg reads source_x86_64; the decoy spelled source_X86_64 must not
+        # stand in for it, or the SKIP now covering y.tar.gz goes unreported.
+        x, y = "https://a.example/x.tar.gz", "https://a.example/y.tar.gz"
+        old = f"source_x86_64=('{x}' '{y}')\nsha256sums_x86_64=('SKIP' 'aa')\n"
+        new = f"source_x86_64=('{y}' '{x}')\nsha256sums_x86_64=('SKIP' 'aa')\nsource_X86_64=('{x}' '{y}')\n"
+
+        self.assert_both_modes(old, new, [
+            ("checksum-skip-added", "HIGH", 2, "aa", "SKIP"),
+            ("source-url-added", "MEDIUM", 3, None, x),
+            ("source-url-added", "MEDIUM", 3, None, y),
+        ], self.CHECKSUM_PREFIXES)
+
+    def test_checksums_in_another_case_do_not_hide_a_removed_checksum_array(self) -> None:
+        old = "source_x86_64=('https://a.example/x.tar.gz')\nsha256sums_x86_64=('aa')\n"
+        new = "source_x86_64=('https://a.example/x.tar.gz')\nsha256sums_X86_64=('aa')\n"
+
+        self.assert_both_modes(
+            old, new, [("checksum-array-removed", "HIGH", 2, "sha256sums_x86_64", None)], self.CHECKSUM_PREFIXES,
+        )
+
+    def test_unchanged_arrays_spelled_in_another_case_give_no_checksum_findings(self) -> None:
+        arrays = "source_X86_64=('https://a.example/x.tar.gz')\nsha256sums_X86_64=('aa')\nsha256sums_x86_64=('SKIP')\n"
+
+        self.assert_both_modes("pkgver=1\n" + arrays, "pkgver=2\n" + arrays, [], self.CHECKSUM_PREFIXES)
+
+    def test_emptying_the_strongest_checksum_array_is_weakening(self) -> None:
+        # makepkg skips an empty checksum array, so only md5sums verifies the source.
+        source = "source=('https://a.example/x.tar.gz')\n"
+
+        self.assert_both_modes(
+            source + "md5sums=('aa')\nsha512sums=('bb')\n",
+            source + "md5sums=('cc')\nsha512sums=()\n",
+            [("checksum-algorithm-weakened", "HIGH", 2, "sha512sums", "md5sums")],
+            self.CHECKSUM_PREFIXES,
+        )
+
+    def test_a_weaker_checksum_array_beside_the_stronger_one_is_not_weakening(self) -> None:
+        # makepkg verifies with every algorithm, so sha256sums still applies.
+        source = "source=('https://a.example/x.tar.gz')\n"
+
+        self.assert_both_modes(
+            source + "sha256sums=('aa')\n", source + "sha256sums=('bb')\nmd5sums=('cc')\n", [], self.CHECKSUM_PREFIXES,
+        )
+
+    def test_skip_already_in_the_same_algorithm_is_not_added(self) -> None:
+        # md5sums, assigned last, has a checksum at index 0, but sha256sums skipped it before too.
+        source = "source=('https://a.example/x.tar.gz' 'https://a.example/y.tar.gz')\n"
+
+        self.assert_both_modes(
+            source + "sha256sums=('SKIP' 'aa')\nmd5sums=('cc' 'dd')\n",
+            source + "sha256sums=('SKIP' 'bb')\nmd5sums=('cc' 'dd')\n",
+            [],
+            self.CHECKSUM_PREFIXES,
+        )
+
+    def test_emptying_a_checksum_array_outside_the_hunk_is_weakening(self) -> None:
+        # The diff shows b2sums=() but not the b2sums it empties, far above.
+        old = "source=('https://a.example/x.tar.gz')\nb2sums=('aa')\na=1\nb=2\nc=3\nd=4\nsha512sums=('bb')\n"
+        new = old + "b2sums=()\nsha256sums=('cc')\n"
+
+        found = self.results(old, new, self.CHECKSUM_PREFIXES)
+
+        weakened = [("checksum-algorithm-weakened", "HIGH", 7, "b2sums", "sha512sums")]
+        self.assertEqual(found["--diff"], weakened)
+        self.assertEqual([f for f in found["updates"] if f[0] == "checksum-algorithm-weakened"], weakened)
+
+    def test_emptied_checksum_array_no_stronger_than_the_remaining_one_is_not_weakening(self) -> None:
+        old = "source=('https://a.example/x.tar.gz')\nmd5sums=('aa')\na=1\nb=2\nc=3\nd=4\nsha512sums=('bb')\n"
+
+        self.assert_both_modes(old, old + "md5sums=()\n", [], self.CHECKSUM_PREFIXES)
+
+    def test_package_review_does_not_keep_aligned_texts(self) -> None:
+        self.results("pkgver=1\nsource=('a')\n", "pkgver=2\nsource=('b')\n")
+
+        self.assertEqual(_aligned_entries.cache_info().currsize, 0)
+
+    def test_unquoted_continued_array_keeps_its_first_line_in_the_legacy_reading(self) -> None:
+        # The legacy reading used to drop the words before " \\", so the
+        # counts seemed to differ and the domain change named the wrong URL.
+        self.assert_both_modes(
+            "source=(https://a.example/x.tar.gz \\\n  https://b.example/y.patch)\nsha256sums=(1 2)\n",
+            "source=(https://b.example/y.patch \\\n  https://c.example/z.patch)\nsha256sums=(2 3)\n",
+            [("source-domain-changed", "HIGH", 2, "https://a.example/x.tar.gz", "https://c.example/z.patch")],
+            self.CHECKSUM_PREFIXES,
+        )
 
 class LookalikePkgbuildUpdateReviewTests(TempRootTestCase):
     """A file named like ``PKGBUILD x`` must not mix into the real PKGBUILD state."""

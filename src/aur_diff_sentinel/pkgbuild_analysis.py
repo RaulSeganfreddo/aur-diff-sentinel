@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayReader,
+    ParsedArray,
     array_readers,
     collect_arrays_from_text,
     is_checksum_name,
@@ -78,19 +81,26 @@ def analyze_pkgbuild_checksums(text: str, *, filename: str | None = None) -> lis
     """
     findings: list[Finding] | None = None
     for reader in array_readers(text):
-        reader_findings = _checksum_skips(text, filename, reader)
+        arrays = collect_arrays_from_text(text, filename=filename, reader=reader)
+        reader_findings = _checksum_skips(arrays, filename, str.lower)
+        if any(array.suffix != array.suffix.lower() for array in arrays):
+            # makepkg reads the suffix as spelled: a decoy in another case must
+            # not stand in for the array it reads.
+            reader_findings = merge_array_findings(reader_findings, _checksum_skips(arrays, filename, str))
         # The first reader's findings are kept as they are, order included.
         findings = reader_findings if findings is None else merge_array_findings(findings, reader_findings)
     return findings or []
 
 
-def _checksum_skips(text: str, filename: str | None, reader: ArrayReader) -> list[Finding]:
+def _checksum_skips(
+    all_arrays: list[ParsedArray], filename: str | None, suffix_key: Callable[[str], str],
+) -> list[Finding]:
     arrays = merge_array_assignments(
-        collect_arrays_from_text(text, filename=filename, reader=reader),
-        key=lambda array: (array.filename, array.name.lower()),
+        all_arrays,
+        key=lambda array: (array.filename, array.name.removesuffix(array.suffix) + suffix_key(array.suffix)),
     ).values()
     sources = {
-        (array.filename, array.suffix.lower()): array
+        (array.filename, suffix_key(array.suffix)): array
         for array in arrays
         if is_source_name(array.name)
     }
@@ -99,7 +109,7 @@ def _checksum_skips(text: str, filename: str | None, reader: ArrayReader) -> lis
     for array in arrays:
         if not is_checksum_name(array.name):
             continue
-        source_array = sources.get((array.filename, array.suffix.lower()))
+        source_array = sources.get((array.filename, suffix_key(array.suffix)))
         for checksum in (value for value in array.values if value.value == "SKIP"):
             source = None
             if source_array is not None and checksum.index < len(source_array.values):

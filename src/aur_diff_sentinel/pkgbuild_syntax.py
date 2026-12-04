@@ -470,10 +470,24 @@ def _legacy_array_words(block: _ArrayBlock) -> list[_Word]:
     words: list[_Word] = []
     for line_number, content, _state in block.lines:
         assignment = ARRAY_START_RE.match(content)
-        value_text = _legacy_array_value_text(assignment.group(3) if assignment else content)
+        value_text = _without_continuation(
+            _legacy_array_value_text(assignment.group(3) if assignment else content)
+        )
         for token in split_array_values(value_text, quoted_fallback=True) if value_text else ():
             words.append(_Word(token, line_number, content))
     return words
+
+
+def _without_continuation(value_text: str) -> str:
+    """Drop a line-ending backslash that follows a blank.
+
+    Bash removes the backslash and the newline, and the blank before them ends
+    the word, so the words on the line are read as without it. Any other
+    trailing backslash is left as it is.
+    """
+    if value_text[-2:] in {" \\", "\t\\"}:
+        return value_text[:-2].rstrip()
+    return value_text
 
 
 def _bash_array_words(block: _ArrayBlock) -> list[_Word]:

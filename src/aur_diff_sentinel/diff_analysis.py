@@ -117,6 +117,14 @@ def _array_findings(
     return findings
 
 
+def _checksum_findings(arrays: DiffArrays) -> list[Finding]:
+    findings = find_removed_checksum_arrays(arrays)
+    findings.extend(find_checksum_algorithm_weakening(arrays))
+    findings.extend(find_checksum_count_mismatches(arrays))
+    findings.extend(find_added_checksum_skips(arrays))
+    return findings
+
+
 def _findings_for_arrays(
     arrays_by_file: Iterable[DiffArrays],
     is_aur_package: Callable[[str], bool] | None,
@@ -124,10 +132,14 @@ def _findings_for_arrays(
     findings: list[Finding] = []
     for scoped_arrays in arrays_by_file:
         findings.extend(compare_source_urls(scoped_arrays.removed_values, scoped_arrays.added_values))
-        findings.extend(find_removed_checksum_arrays(scoped_arrays))
-        findings.extend(find_checksum_algorithm_weakening(scoped_arrays))
-        findings.extend(find_checksum_count_mismatches(scoped_arrays))
-        findings.extend(find_added_checksum_skips(scoped_arrays))
+        checksum_findings = _checksum_findings(scoped_arrays)
+        if scoped_arrays.has_mixed_case_suffix():
+            # makepkg reads the suffix as spelled: a decoy in another case must
+            # not stand in for the array it reads.
+            checksum_findings = merge_array_findings(
+                checksum_findings, _checksum_findings(scoped_arrays.with_exact_suffixes()),
+            )
+        findings.extend(checksum_findings)
         findings.extend(find_dependency_changes(scoped_arrays, is_aur_package=is_aur_package))
         findings.extend(find_unresolved_subscripts(scoped_arrays))
     return findings

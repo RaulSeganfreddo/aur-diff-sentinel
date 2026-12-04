@@ -546,10 +546,10 @@ def _domain_scheme_key(finding: Finding) -> tuple[str, str]:
 
 def find_removed_checksum_arrays(arrays: DiffArrays) -> list[Finding]:
     findings: list[Finding] = []
-    new_checksums_by_suffix = checksum_arrays_by_suffix(arrays.new_state)
+    new_checksums_by_suffix = checksum_arrays_by_suffix(arrays.new_state, arrays.suffix_key)
 
     for old_array in arrays.removed:
-        if is_checksum_name(old_array.name) and old_array.suffix.lower() not in new_checksums_by_suffix:
+        if is_checksum_name(old_array.name) and arrays.suffix_key(old_array.suffix) not in new_checksums_by_suffix:
             findings.append(
                 diff_finding(
                     rule_id="checksum-array-removed",
@@ -566,42 +566,67 @@ def find_removed_checksum_arrays(arrays: DiffArrays) -> list[Finding]:
 
 
 def find_checksum_algorithm_weakening(arrays: DiffArrays) -> list[Finding]:
+    """Report a suffix whose strongest verifying checksum algorithm got weaker.
+
+    makepkg verifies the sources with every algorithm that has checksums, so
+    adding a weaker array beside a stronger one weakens nothing, while emptying
+    the stronger one does.
+    """
     findings: list[Finding] = []
-    old_checksums = checksum_arrays_by_suffix(arrays.old_state)
-    changed_new_checksums = checksum_arrays_by_suffix(arrays.added)
-
-    for suffix, new_array in changed_new_checksums.items():
-        old_array = old_checksums.get(suffix)
-        if old_array is None:
-            continue
-
-        old_algorithm = old_array.checksum_algorithm
-        new_algorithm = new_array.checksum_algorithm
-        if old_algorithm is None or new_algorithm is None:
-            continue
-        if CHECKSUM_STRENGTH[new_algorithm] >= CHECKSUM_STRENGTH[old_algorithm]:
-            continue
-
-        findings.append(_weakening_finding(old_array, new_array))
-
-    # The comparison above pairs the last assigned arrays of a suffix, whatever
-    # their algorithms, so dropping the strongest of several arrays could go
-    # unreported. Compare the strongest algorithm before and after as well.
-    old_by_suffix = _checksum_arrays_per_suffix(arrays.old_state)
-    new_by_suffix = _checksum_arrays_per_suffix(arrays.new_state)
-    reported = {(finding.line_number, finding.old_value, finding.new_value) for finding in findings}
+    old_by_suffix = _checksum_arrays_per_suffix(arrays.old_state, arrays.suffix_key)
+    new_by_suffix = _checksum_arrays_per_suffix(arrays.new_state, arrays.suffix_key)
     for suffix in _changed_suffixes(arrays, is_checksum_name):
-        old_array = max(old_by_suffix.get(suffix, ()), key=_checksum_strength, default=None)
-        new_array = max(new_by_suffix.get(suffix, ()), key=_checksum_strength, default=None)
+        old_array = _strongest_verifying(old_by_suffix.get(suffix, ()))
+        new_array = _strongest_verifying(new_by_suffix.get(suffix, ()))
         if old_array is None or new_array is None:
             continue
         if _checksum_strength(new_array) >= _checksum_strength(old_array):
             continue
-        finding = _weakening_finding(old_array, new_array)
-        if (finding.line_number, finding.old_value, finding.new_value) not in reported:
-            findings.append(finding)
+        findings.append(_weakening_finding(old_array, new_array))
 
+    findings.extend(_hidden_emptied_checksums(arrays, old_by_suffix, new_by_suffix, findings))
     return findings
+
+
+def _hidden_emptied_checksums(
+    arrays: DiffArrays,
+    old_by_suffix: dict[str, list[ParsedArray]],
+    new_by_suffix: dict[str, list[ParsedArray]],
+    reported: list[Finding],
+) -> list[Finding]:
+    """Report an emptied checksum array whose old assignment lies outside the hunk.
+
+    A diff shows ``b2sums=()`` without the ``b2sums`` it empties when that one
+    is far away, so the comparison above cannot see that b2 verified before.
+    An emptied array stronger than every array that still verifies is taken as
+    the algorithm the baseline used.
+    """
+    reported_suffixes = {arrays.suffix_key(array_suffix(finding.new_value or "")) for finding in reported}
+    findings: list[Finding] = []
+    for emptied in arrays.added:
+        if not is_checksum_name(emptied.name) or emptied.values or emptied.partial:
+            continue
+        suffix = arrays.suffix_key(emptied.suffix)
+        if suffix in reported_suffixes or any(
+            array.checksum_algorithm == emptied.checksum_algorithm for array in old_by_suffix.get(suffix, ())
+        ):
+            continue
+        new_array = _strongest_verifying(new_by_suffix.get(suffix, ()))
+        if new_array is None or _checksum_strength(new_array) >= _checksum_strength(emptied):
+            continue
+        findings.append(_weakening_finding(emptied, new_array))
+        reported_suffixes.add(suffix)
+    return findings
+
+
+def _strongest_verifying(arrays: list[ParsedArray] | tuple[()]) -> ParsedArray | None:
+    """The strongest array that makepkg verifies with: an empty one verifies nothing.
+
+    An array cut by the end of a hunk may hold more values, so it counts.
+    """
+    return max(
+        (array for array in arrays if array.values or array.partial), key=_checksum_strength, default=None,
+    )
 
 
 def _weakening_finding(old_array: ParsedArray, new_array: ParsedArray) -> Finding:
@@ -619,7 +644,7 @@ def _weakening_finding(old_array: ParsedArray, new_array: ParsedArray) -> Findin
 def _changed_suffixes(arrays: DiffArrays, predicate: Callable[[str], bool]) -> dict[str, None]:
     """Suffixes, in order, of the changed arrays whose names match ``predicate``."""
     return dict.fromkeys(
-        array.suffix.lower() for array in (*arrays.removed, *arrays.added) if predicate(array.name)
+        arrays.suffix_key(array.suffix) for array in (*arrays.removed, *arrays.added) if predicate(array.name)
     )
 
 
@@ -627,18 +652,20 @@ def _checksum_strength(array: ParsedArray) -> int:
     return CHECKSUM_STRENGTH[array.checksum_algorithm or ""]
 
 
-def _checksum_arrays_per_suffix(arrays: tuple[ParsedArray, ...]) -> dict[str, list[ParsedArray]]:
+def _checksum_arrays_per_suffix(
+    arrays: tuple[ParsedArray, ...], suffix_key: Callable[[str], str],
+) -> dict[str, list[ParsedArray]]:
     """The checksum arrays of each suffix, one per algorithm."""
     per_suffix: dict[str, list[ParsedArray]] = {}
-    for (suffix, _), array in checksum_arrays_by_algorithm(arrays).items():
+    for (suffix, _), array in checksum_arrays_by_algorithm(arrays, suffix_key).items():
         per_suffix.setdefault(suffix, []).append(array)
     return per_suffix
 
 
 def find_checksum_count_mismatches(arrays: DiffArrays) -> list[Finding]:
     findings: list[Finding] = []
-    source_arrays = source_arrays_by_suffix(arrays.new_state)
-    checksum_arrays = checksum_arrays_by_suffix(arrays.new_state)
+    source_arrays = source_arrays_by_suffix(arrays.new_state, arrays.suffix_key)
+    checksum_arrays = checksum_arrays_by_suffix(arrays.new_state, arrays.suffix_key)
 
     for suffix, source_array in source_arrays.items():
         checksum_array = checksum_arrays.get(suffix)
@@ -647,7 +674,7 @@ def find_checksum_count_mismatches(arrays: DiffArrays) -> list[Finding]:
 
     # Every algorithm is checked, not only the last assigned array of a suffix.
     reported = {finding.line_number for finding in findings}
-    for (suffix, _), checksum_array in checksum_arrays_by_algorithm(arrays.new_state).items():
+    for (suffix, _), checksum_array in checksum_arrays_by_algorithm(arrays.new_state, arrays.suffix_key).items():
         source_array = source_arrays.get(suffix)
         if (
             source_array is not None
@@ -682,25 +709,27 @@ def _count_mismatch_finding(source_array: ParsedArray, checksum_array: ParsedArr
 
 
 def find_added_checksum_skips(arrays: DiffArrays) -> list[Finding]:
-    old_checksums_by_suffix = checksum_arrays_by_suffix(arrays.old_state)
-    old_checksums_by_algorithm = checksum_arrays_by_algorithm(arrays.old_state)
-    new_sources_by_suffix = source_arrays_by_suffix(arrays.new_state)
+    key = arrays.suffix_key
+    old_checksums_by_suffix = checksum_arrays_by_suffix(arrays.old_state, key)
+    old_checksums_by_algorithm = checksum_arrays_by_algorithm(arrays.old_state, key)
+    new_sources_by_suffix = source_arrays_by_suffix(arrays.new_state, key)
     findings: list[Finding] = []
 
     for new_value in (value for value in arrays.added_values if is_checksum_name(value.name) and value.value):
         if new_value.value != "SKIP":
             continue
-        old_value = paired_array_value(new_value, old_checksums_by_suffix)
-        if old_value == "SKIP":
-            # The value above may come from another algorithm's array: a SKIP
-            # replacing a real checksum must not hide behind an old SKIP there.
-            same_algorithm = old_checksums_by_algorithm.get(
-                (array_suffix(new_value.name).lower(), checksum_algorithm(new_value.name))
-            )
-            if same_algorithm is not None:
-                old_value = _value_at(same_algorithm, new_value.index)
+        # makepkg checks each algorithm on its own, so a SKIP replaces the old
+        # value of its own algorithm; another algorithm's array stands in only
+        # when the baseline had none of this one.
+        same_algorithm = old_checksums_by_algorithm.get(
+            (key(array_suffix(new_value.name)), checksum_algorithm(new_value.name))
+        )
+        if same_algorithm is not None:
+            old_value = _value_at(same_algorithm, new_value.index)
+        else:
+            old_value = paired_array_value(new_value, old_checksums_by_suffix, key)
         if old_value != "SKIP":
-            source_value = paired_array_value(new_value, new_sources_by_suffix)
+            source_value = paired_array_value(new_value, new_sources_by_suffix, key)
             findings.append(_skip_added_finding(new_value, old_value, source_value))
 
     findings.extend(_inherited_checksum_skips(arrays, findings))
@@ -714,10 +743,10 @@ def _inherited_checksum_skips(arrays: DiffArrays, reported: list[Finding]) -> li
     SKIP onto another source without adding one, so each SKIP of a suffix whose
     sources or checksums changed is checked against the source it now covers.
     """
-    old_sources = source_arrays_by_suffix(arrays.old_state)
-    new_sources = source_arrays_by_suffix(arrays.new_state)
-    old_checksums = checksum_arrays_by_algorithm(arrays.old_state)
-    old_checksums_per_suffix = _checksum_arrays_per_suffix(arrays.old_state)
+    old_sources = source_arrays_by_suffix(arrays.old_state, arrays.suffix_key)
+    new_sources = source_arrays_by_suffix(arrays.new_state, arrays.suffix_key)
+    old_checksums = checksum_arrays_by_algorithm(arrays.old_state, arrays.suffix_key)
+    old_checksums_per_suffix = _checksum_arrays_per_suffix(arrays.old_state, arrays.suffix_key)
     changed = _changed_suffixes(arrays, lambda name: is_source_name(name) or is_checksum_name(name))
     severities = list(Severity)  # most severe first
     # The most severe checksum-skip-added already reported on each line.
@@ -729,7 +758,7 @@ def _inherited_checksum_skips(arrays: DiffArrays, reported: list[Finding]) -> li
     previous: dict[tuple[str, str | None, str], str | None] = {}
     findings: list[Finding] = []
 
-    for (suffix, algorithm), new_array in checksum_arrays_by_algorithm(arrays.new_state).items():
+    for (suffix, algorithm), new_array in checksum_arrays_by_algorithm(arrays.new_state, arrays.suffix_key).items():
         new_source = new_sources.get(suffix)
         if suffix not in changed or new_source is None:
             continue

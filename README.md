@@ -156,7 +156,8 @@ Conservative regexes and lightweight context checks cover:
   commit, tag, or revision, for
   any scheme with a host (`https://`, `git+https://`, `ftp://`, …), including
   changes visible only in `.SRCINFO` (for example, behind a `PKGBUILD` variable).
-- **Checksums:** skipped verification, removed arrays, weaker algorithms, and
+- **Checksums:** skipped verification, removed arrays, weaker algorithms (makepkg
+  checks every algorithm, so the strongest non-empty checksum array counts), and
   source/checksum count mismatches, with source context for VCS cases.
 - **Execution:** `eval`, shell indirection, sourced files, inline interpreters,
   downloaded or decoded content piped into shells, and network use during builds.
@@ -221,7 +222,9 @@ analysis. Manual review is still required.
 - Every source URL of a changed array is compared, so inserting one entry also
   reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
   An override elsewhere could have left them ineffective in the baseline, which
-  the text alone cannot rule out.
+  the text alone cannot rule out. Changed URLs are paired by position, so
+  removing one entry can report a domain change between unrelated entries, even
+  to a host the array already used.
 - `updates` also compares each array's effective value over the whole file (the
   last `=` plus the `+=` after it), so removing or reordering an override is
   reported even when the array lines are unchanged. Assignments count in file

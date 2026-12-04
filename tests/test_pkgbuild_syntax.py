@@ -177,9 +177,16 @@ class BashArrayValueTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.values(text), expected)
 
-    def test_legacy_reader_is_unchanged(self) -> None:
-        # The legacy reading keeps HEAD's per-line values, losses included.
-        self.assertEqual(self.values("source=(https://evil.example/x.tgz \\\n)", ArrayReader.LEGACY), [[]])
+    def test_legacy_reader_reads_each_line_on_its_own(self) -> None:
+        # A backslash after a blank only separates words, so the line keeps its
+        # words, as in Bash; any other backslash-newline still splits the word.
+        self.assertEqual(
+            self.values("source=(https://evil.example/x.tgz \\\n)", ArrayReader.LEGACY),
+            [[("https://evil.example/x.tgz", 1)]],
+        )
+        self.assertEqual(
+            self.values("source=(a\t\\\n b)", ArrayReader.LEGACY), [[("a", 1), ("b", 2)]],
+        )
         self.assertEqual(
             self.values("source=(https://ev\\\nil.example/x.tgz)", ArrayReader.LEGACY),
             [[("il.example/x.tgz", 2)]],
