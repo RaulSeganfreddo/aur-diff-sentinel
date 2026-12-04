@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 from difflib import SequenceMatcher
+from functools import lru_cache
 from itertools import accumulate
 
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
@@ -148,10 +149,7 @@ def _text_for(
 
 
 def _file_section(file: DiffFile, old_text: str, new_text: str, reader: ArrayReader) -> list[str]:
-    old_lines = physical_lines(old_text, keepends=True)
-    new_lines = physical_lines(new_text, keepends=True)
-    # Same comparison as the cached diff (``unified_diff_dirs``), so changed lines agree.
-    entries = _aligned_entries(old_lines, new_lines)
+    entries = _aligned_entries(old_text, new_text)
     hunks = _render_hunks(
         entries,
         _shown_entries(entries, old_text, new_text, reader),
@@ -165,11 +163,19 @@ def _file_section(file: DiffFile, old_text: str, new_text: str, reader: ArrayRea
     ]
 
 
-def _aligned_entries(
-    old_lines: list[str],
-    new_lines: list[str],
-) -> list[Entry]:
-    """List every line as (tag, old index, new index) in diff order."""
+def forget_aligned_texts() -> None:
+    """Drop the cached alignments once every reader has seen a package's files."""
+    _aligned_entries.cache_clear()
+
+
+# Every reader view of a file pair aligns the same lines: keep the last few
+# alignments so difflib runs once per pair, not once per reader.
+@lru_cache(maxsize=4)
+def _aligned_entries(old_text: str, new_text: str) -> tuple[Entry, ...]:
+    """List every line as (tag, old index, new index, text) in diff order."""
+    # Same comparison as the cached diff (``unified_diff_dirs``), so changed lines agree.
+    old_lines = physical_lines(old_text, keepends=True)
+    new_lines = physical_lines(new_text, keepends=True)
     entries: list[Entry] = []
     for tag, old_start, old_end, new_start, new_end in SequenceMatcher(
         None, old_lines, new_lines
@@ -182,11 +188,11 @@ def _aligned_entries(
         else:
             entries.extend(("-", n, None, old_lines[n].rstrip("\n")) for n in range(old_start, old_end))
             entries.extend(("+", None, n, new_lines[n].rstrip("\n")) for n in range(new_start, new_end))
-    return entries
+    return tuple(entries)
 
 
 def _shown_entries(
-    entries: list[Entry],
+    entries: tuple[Entry, ...],
     old_text: str,
     new_text: str,
     reader: ArrayReader,
@@ -228,7 +234,7 @@ def _shown_entries(
 
 
 def _render_hunks(
-    entries: list[Entry],
+    entries: tuple[Entry, ...],
     shown: list[bool],
 ) -> list[str]:
     hunks: list[str] = []

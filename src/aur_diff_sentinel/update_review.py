@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from aur_diff_sentinel.array_context_diff import array_context_diff, effective_array_changes
+from aur_diff_sentinel.array_context_diff import array_context_diff, effective_array_changes, forget_aligned_texts
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
     AurCache,
@@ -322,16 +322,19 @@ def _review_metadata_changes(
         old_texts = _old_texts_from_baseline_dir(diff_text, cache.baseline_dir(package))
         array_diff_texts: dict[ArrayReader, str] = {}
         effective_arrays: dict[ArrayReader, tuple[DiffArrays, ...]] = {}
-        for reader in array_readers(*old_texts.values(), *new_texts.values()):
-            array_diff_text, array_errors = array_context_diff(
-                diff_text, old_texts, new_texts, reader=reader
-            )
-            errors = [*errors, *array_errors]
-            if array_diff_text is not None:
-                array_diff_texts[reader] = array_diff_text
-            effective_arrays[reader] = effective_array_changes(
-                diff_text, old_texts, new_texts, reader=reader
-            )
+        try:
+            for reader in array_readers(*old_texts.values(), *new_texts.values()):
+                array_diff_text, array_errors = array_context_diff(
+                    diff_text, old_texts, new_texts, reader=reader
+                )
+                errors = [*errors, *array_errors]
+                if array_diff_text is not None:
+                    array_diff_texts[reader] = array_diff_text
+                effective_arrays[reader] = effective_array_changes(
+                    diff_text, old_texts, new_texts, reader=reader
+                )
+        finally:
+            forget_aligned_texts()
         findings = scan_diff_text(
             diff_text,
             scriptlet_files=scriptlet_files,
