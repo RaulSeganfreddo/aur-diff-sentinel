@@ -8,6 +8,7 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     collect_arrays_from_text,
     merge_array_assignments,
     physical_lines,
+    unresolved_subscript,
 )
 
 
@@ -260,12 +261,51 @@ class SubscriptTests(unittest.TestCase):
             ["[5]=a", "[5]=b", "[5]=c", "[5]=d", "[5]=e", "[5]x", "[5]=f", "x[5]=g", "[5]", "[5]+=h"],
         )
 
+    def test_a_subscript_ends_where_bash_finds_it_after_quote_removal(self) -> None:
+        # Bash removes the quotes of the word first, then reads the subscript up to the ``]`` that closes it.
+        cases = {
+            "source=(a [0\\]=http://evil/y]= q)": ["http://evil/y]=", "q"],
+            "source=(['0]=http://evil/y']=)": ["http://evil/y]="],
+            "source=(https: ['0]+=//evil/x']=)": ["https://evil/x]="],
+            "source=([0\\]+=x]=y)": ["x]=y"],
+            'source=([0"]=y"]=z)': ["y]=z"],
+            "source=(a [' 0 ']=b)": ["b"],
+            "source=(['2']=p [\"0\"]=q)": ["q", "p"],
+            'source=(["1"]=x y [0]=z)': ["z", "x", "y"],
+            "source=([a[1]]=x)": ["x"],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual([value for value, _index, _line in self.values(text)[0]], expected)
+
+    def test_a_bracket_that_quote_removal_leaves_unclosed_or_unassigned_keeps_the_word_literal(self) -> None:
+        text = "depends=([1\"]\"]=x [\"]\"]=x [ \\[-1]=x [1\\']=x ['0]+']=x ['[0]]']=x)"
+        (array,) = collect_arrays_from_text(text, reader=ArrayReader.BASH)
+
+        self.assertEqual(
+            [value.value for value in array.values],
+            ["[1]]=x", "[]]=x", "[ [-1]=x", "[1']=x", "[0]+]=x", "[[0]]]=x"],
+        )
+        self.assertIsNone(unresolved_subscript(array))
+
+    def test_a_subscript_that_depends_on_an_expansion_stays_unresolved(self) -> None:
+        # Bash splits the word after expanding ``$x``, so the split Bash's parser saw is kept.
+        (array,) = collect_arrays_from_text('source=([0"]"$x]=https://evil/x)', reader=ArrayReader.BASH)
+
+        self.assertEqual([value.value for value in array.values], ["https://evil/x"])
+        self.assertIsNotNone(unresolved_subscript(array))
+
+    def test_an_expansion_after_the_subscript_does_not_move_it(self) -> None:
+        (array,) = collect_arrays_from_text("source=([0\\]=$x]=v)", reader=ArrayReader.BASH)
+
+        self.assertEqual([value.value for value in array.values], ["$x]=v"])
+        self.assertIsNone(unresolved_subscript(array))
+
     def test_subscripts_that_are_not_decimal_literals_keep_every_value_in_file_order(self) -> None:
         for text in (
             "depends=([pkgrel]=x y [0]=z)",
             "depends=([010]=x y [0]=z)",
             "depends=([1+1]=x y [0]=z)",
-            "depends=([\"1\"]=x y [0]=z)",
             "depends=([99999999999999999999]=x y [0]=z)",
             "depends=([" + "9" * 5000 + "]=x y [0]=z)",
         ):

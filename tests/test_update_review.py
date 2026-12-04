@@ -2132,6 +2132,19 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
 
         self.assert_both_modes(old, new, [("source-url-added", "MEDIUM", 1, None, "https://evil.example.net/b.tar.gz")])
 
+    def assert_url_after_a_bracket_is_reported(self, new: str) -> None:
+        # Bash removes quotes before it reads the subscript, so it ends at the first ``]`` and the URL is the value.
+        self.assert_both_modes("source=('https://good.example.org/a.tar.gz')\n", new, [
+            ("source-domain-changed", "HIGH", 1, "https://good.example.org/a.tar.gz",
+             "https://evil.example.net/a.tar.gz#]="),
+        ])
+
+    def test_url_after_an_escaped_bracket_in_a_subscript_is_reported(self) -> None:
+        self.assert_url_after_a_bracket_is_reported("source=([0\\]=https://evil.example.net/a.tar.gz#]=)\n")
+
+    def test_url_after_a_quoted_bracket_in_a_subscript_is_reported(self) -> None:
+        self.assert_url_after_a_bracket_is_reported("source=(['0]=https://evil.example.net/a.tar.gz#']=)\n")
+
     def test_parenthesis_inside_a_subscript_does_not_end_the_array(self) -> None:
         old = "source=('https://good.example.org/a.tar.gz')\n"
         new = "source=([(0)]=https://evil.example.net/a.tar.gz)\n"

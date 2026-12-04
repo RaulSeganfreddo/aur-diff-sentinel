@@ -403,7 +403,7 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
 
     A ``[`` that starts a word opens a subscript, which runs to the matching
     ``]`` across blanks, ``)``, ``#`` and lines. Followed by an unquoted ``=``
-    or ``+=`` it is removed from the word and returned apart.
+    or ``+=`` it makes the word an assignment, which ``_array_word`` splits.
     """
     words: list[_Word] = []
     word: list[str] | None = None
@@ -413,7 +413,7 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
     depth = 0  # nesting of the ``[...]`` that starts a word
     subscript: list[str] | None = None  # its text, if it starts the current word
     after_subscript = ""  # "]" right after the subscript, "+" after ``]+``
-    assignment: tuple[str, bool] | None = None
+    assignment: _Assignment | None = None
     chars = _array_chars(block)
     for char, line in chars:
         if depth and subscript is not None:
@@ -421,10 +421,8 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
         # Bash removes backslash-newline first, so it keeps ``]`` or ``]+`` waiting for ``=``.
         held = after_subscript
         if after_subscript:
-            if char == "=" and subscript is not None:
-                assignment = ("".join(subscript), after_subscript == "+")
-                word, after_subscript = [], ""
-                continue
+            if char == "=" and subscript is not None and word is not None:
+                assignment = _Assignment("".join(subscript), len("".join(word)) + 1, after_subscript == "+")
             after_subscript = "+" if char == "+" and after_subscript == "]" else ""
         if quote == "'":
             if char == "'":
@@ -469,7 +467,7 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
             if char == "#":
                 char = next((c for c, _line in chars if c == "\n"), "\n")
             if word is not None:
-                words.append(_Word("".join(word), *word_line, *(assignment or ())))
+                words.append(_array_word("".join(word), word_line, assignment))
                 word, subscript, assignment = None, None, None
             word_start = char != "\r"
             continue
@@ -479,8 +477,71 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
             word, word_line = [], line
         word.append(char)
     if word is not None:
-        words.append(_Word("".join(word), *word_line, *(assignment or ())))
+        words.append(_array_word("".join(word), word_line, assignment))
     return words
+
+
+class _Assignment(NamedTuple):
+    """The ``[subscript]=`` Bash's parser sees in the raw text of a word."""
+
+    subscript: str  # raw text inside the brackets
+    value_start: int  # where the value starts in the word without quotes
+    append: bool
+
+
+def _array_word(text: str, line: tuple[int, str], assignment: _Assignment | None) -> _Word:
+    """Split ``[subscript]=value`` off a word without quotes as Bash does.
+
+    Bash's parser marks the word as an assignment from its raw text, then Bash
+    removes the quotes and reads the subscript again, up to the ``]`` that
+    closes it. Without ``]=`` or ``]+=`` there the word is a literal value.
+    When the word holds an expansion, which may add or move a ``]``, the split
+    the parser saw is kept: that subscript is never a decimal literal, so it is
+    reported as unresolved.
+    """
+    if assignment is None:
+        return _Word(text, *line)
+    end = _subscript_end(text)
+    if end is not None:
+        for operator in ("=", "+="):
+            if text.startswith(operator, end + 1):
+                return _Word(text[end + 1 + len(operator) :], *line, text[1:end], operator == "+=")
+    if "$" in text or "`" in text:
+        return _Word(text[assignment.value_start :], *line, assignment.subscript, assignment.append)
+    return _Word(text, *line)
+
+
+def _subscript_end(text: str) -> int | None:
+    """Return the index of the ``]`` that closes the ``[`` starting ``text``, as Bash's ``skipsubscript``.
+
+    Brackets nest, a backslash escapes the next character, and quotes are
+    skipped to their end (to the end of the text when left open).
+    """
+    depth = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "'":
+            closing = text.find("'", index + 1)
+            index = len(text) if closing < 0 else closing + 1
+            continue
+        if char == '"':
+            index += 1
+            while index < len(text) and text[index] != '"':
+                index += 2 if text[index] == "\\" else 1
+            index += 1
+            continue
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if not depth:
+                return index
+        index += 1
+    return None
 
 
 def _array_chars(block: _ArrayBlock) -> Iterator[tuple[str, tuple[int, str]]]:

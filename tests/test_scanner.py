@@ -145,11 +145,16 @@ class ScannerTests(unittest.TestCase):
             "source=('https://example.org/a.tar.gz'",
             "        https: [x]+=//evil.example/b.tar.gz)",
             "depends=([pkgrel]=glibc)",
+            'makedepends=([0"]"$x]=gcc)',
         )
 
         self.assertEqual(
             [(f.rule_id, f.severity, f.line_number) for f in scan_text(text) if f.rule_id == "array-subscript-unresolved"],
-            [("array-subscript-unresolved", Severity.MEDIUM, 3), ("array-subscript-unresolved", Severity.MEDIUM, 4)],
+            [
+                ("array-subscript-unresolved", Severity.MEDIUM, 3),
+                ("array-subscript-unresolved", Severity.MEDIUM, 4),
+                ("array-subscript-unresolved", Severity.MEDIUM, 5),
+            ],
         )
 
     def test_decimal_or_quoted_subscripts_are_not_reported_as_unreadable(self) -> None:
@@ -158,6 +163,7 @@ class ScannerTests(unittest.TestCase):
             "sha256sums=([1]=abc [0]=def)",
             "depends=('[x]=glibc' \"[y]=zlib\")",
             "_doc='source=([x]=y)'",
+            "optdepends=(['1']=a [\" 0\"]=b [1\"]\"]=c [\"]\"]=d)",
         )
 
         self.assertNotIn("array-subscript-unresolved", [f.rule_id for f in scan_text(text)])
