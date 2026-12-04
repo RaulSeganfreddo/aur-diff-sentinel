@@ -43,6 +43,9 @@ def analyze_source_diff(
     findings are added to those of ``text``, never substituted for them: the
     array rules merge every assignment they can see, so a wider view alone
     could hide what the plain diff reports. Every other check reads ``text``.
+    For a reader without such a view, the findings of ``text`` read with
+    arrays cut by the end of a hunk (``collect_diff_arrays(partial=True)``)
+    are added in the same way.
 
     ``effective_arrays`` optionally maps an array reader to the changed
     effective array values of whole files (see ``effective_array_changes``).
@@ -57,8 +60,8 @@ def analyze_source_diff(
     findings: list[Finding] = find_added_metadata_files(text)
     array_findings: list[Finding] | None = None
     for reader in ARRAY_READERS:
-        reader_findings = _array_findings(text, is_aur_package, reader)
         array_text = array_texts.get(reader) if array_texts else None
+        reader_findings = _array_findings(text, is_aur_package, reader, partial=array_text is None)
         if array_text is not None:
             reader_findings = merge_array_findings(
                 _array_findings(array_text, is_aur_package, reader), reader_findings
@@ -96,8 +99,20 @@ def _array_findings(
     text: str,
     is_aur_package: Callable[[str], bool] | None,
     reader: ArrayReader,
+    *,
+    partial: bool = False,
 ) -> list[Finding]:
-    return _findings_for_arrays(collect_diff_arrays(text, reader=reader).by_filename(), is_aur_package)
+    """Return the findings of the arrays in ``text``.
+
+    With ``partial`` the findings of arrays still open where their hunk ends,
+    read up to there, are added. Both readings are kept: the reader cannot
+    tell an array the hunk cuts from one it cannot close.
+    """
+    arrays = collect_diff_arrays(text, reader=reader, partial=True)
+    findings = _findings_for_arrays(arrays.complete().by_filename(), is_aur_package)
+    if partial and any(array.partial for array in (*arrays.old_state, *arrays.new_state)):
+        findings = merge_array_findings(findings, _findings_for_arrays(arrays.by_filename(), is_aur_package))
+    return findings
 
 
 def _findings_for_arrays(

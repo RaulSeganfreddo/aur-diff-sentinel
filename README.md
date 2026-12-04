@@ -195,7 +195,10 @@ analysis. Manual review is still required.
   `updates` uses the full candidate file.
 - In `--diff` mode, a value inside a long multi-line array whose opening line is
   outside the hunk context is not compared; `updates` widens the context to whole
-  changed arrays, as far as the parser can delimit them.
+  changed arrays, as far as the parser can delimit them. An array whose opening
+  line is inside the hunk but whose closing `)` is not is read up to the end of
+  the hunk, without the source and checksum count check and without reporting
+  dependencies removed from it.
 - Arrays are read twice, line by line with simple quoting and as a whole with
   Bash quoting, comments, line continuations and `[index]=` elements, and the
   findings of both readings are reported. Bash computes a subscript that is not

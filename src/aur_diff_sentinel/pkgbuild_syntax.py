@@ -109,6 +109,9 @@ class ParsedArray:
     # ``+=`` appends can be placed as Bash places them. A merged array kept in
     # file order has the words of all its assignments.
     elements: tuple[ArrayElement, ...] = ()
+    # Read only up to the end of a diff hunk: the closing ``)`` lies outside it,
+    # so the values are a prefix of the array (see ``ArrayCollector.flush``).
+    partial: bool = False
 
     @property
     def suffix(self) -> str:
@@ -132,6 +135,7 @@ class _ArrayBlock:
     changed: bool
     next_state: LineState = LINE_START
     reader: ArrayReader = ArrayReader.LEGACY
+    partial: bool = False
 
 
 class ArrayCollector:
@@ -179,6 +183,20 @@ class ArrayCollector:
         if "(" in rest and closing is None:
             self.active = block
             return None
+        return _parsed_array(block)
+
+    def flush(self) -> ParsedArray | None:
+        """Return the array still open, read up to the last line fed, and reset.
+
+        The array is marked ``partial``: its values are those of the lines fed,
+        without a last word the end of those lines cuts (an open quote, a line
+        continuation or an open subscript).
+        """
+        block = self.active
+        if block is None:
+            return None
+        self.active = None
+        block.partial = True
         return _parsed_array(block)
 
     def _finish(self) -> ParsedArray:
@@ -267,7 +285,8 @@ def merge_array_assignments(
             for assignment in appended:
                 offset = len(values)
                 values.extend(replace(value, index=offset + value.index) for value in assignment.values)
-        merged[array_key] = replace(array, values=tuple(values), elements=elements)
+        partial = any(assignment.partial for assignment in appended)
+        merged[array_key] = replace(array, values=tuple(values), elements=elements, partial=partial)
     return merged
 
 
@@ -369,6 +388,7 @@ def _parsed_array(block: _ArrayBlock) -> ParsedArray:
         changed=block.changed,
         end_line_number=block.lines[-1][0],
         elements=elements,
+        partial=block.partial,
     )
 
 
@@ -414,6 +434,7 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
     subscript: list[str] | None = None  # its text, if it starts the current word
     after_subscript = ""  # "]" right after the subscript, "+" after ``]+``
     assignment: _Assignment | None = None
+    closed = False
     chars = _array_chars(block)
     for char, line in chars:
         if depth and subscript is not None:
@@ -462,6 +483,7 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
             word_start = False
             subscript = [] if word is None else None
         elif char == ")":
+            closed = True
             break
         elif char in _BLANKS or (char == "#" and word_start):
             if char == "#":
@@ -476,7 +498,8 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
         if word is None:
             word, word_line = [], line
         word.append(char)
-    if word is not None:
+    # Each line ends with a newline, so a partial array still in a word was cut inside it.
+    if word is not None and (closed or not block.partial):
         words.append(_array_word("".join(word), word_line, assignment))
     return words
 

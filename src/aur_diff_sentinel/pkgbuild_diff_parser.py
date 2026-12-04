@@ -35,6 +35,13 @@ class DiffArrays:
     def added_values(self) -> list[ArrayValue]:
         return [value for array in self.added for value in array.values]
 
+    def complete(self) -> DiffArrays:
+        """Return these arrays without those cut by the end of a hunk (``ParsedArray.partial``)."""
+        return DiffArrays(*(
+            tuple(array for array in arrays if not array.partial)
+            for arrays in (self.removed, self.added, self.old_state, self.new_state)
+        ))
+
     def by_filename(self) -> tuple[DiffArrays, ...]:
         filenames = dict.fromkeys(
             array.filename
@@ -52,20 +59,35 @@ class DiffArrays:
         )
 
 
-def collect_diff_arrays(text: str, *, reader: ArrayReader = ArrayReader.LEGACY) -> DiffArrays:
+def collect_diff_arrays(
+    text: str,
+    *,
+    reader: ArrayReader = ArrayReader.LEGACY,
+    partial: bool = False,
+) -> DiffArrays:
+    """Collect the arrays of the PKGBUILD hunks of a unified diff.
+
+    An array whose closing ``)`` lies after the end of its hunk is dropped, or
+    with ``partial`` read up to the end of the hunk and marked ``partial``.
+    """
     changed: dict[str, list[ParsedArray]] = {"-": [], "+": []}
     states: dict[str, list[ParsedArray]] = {"-": [], "+": []}
     collectors = {"-": ArrayCollector(sign="-", reader=reader), "+": ArrayCollector(sign="+", reader=reader)}
     current_hunk: int | None = None
 
+    def end_hunk() -> None:
+        for sign, collector in collectors.items():
+            if not partial:
+                collector.reset()
+            elif (array := collector.flush()) is not None:
+                _keep(array, changed[sign], states[sign])
+
     for line in iter_diff_lines(text):
         if line.hunk_index != current_hunk:
-            for collector in collectors.values():
-                collector.reset()
+            end_hunk()
             current_hunk = line.hunk_index
         if not is_pkgbuild(line.filename):
-            for collector in collectors.values():
-                collector.reset()
+            end_hunk()
             continue
 
         if line.change_type == "removed":
@@ -83,6 +105,7 @@ def collect_diff_arrays(text: str, *, reader: ArrayReader = ArrayReader.LEGACY) 
             new_line = line.new_line_number if line.new_line_number is not None else line.line_number
             _feed(collectors["-"], line.content, old_line, line.filename, False, changed["-"], states["-"])
             _feed(collectors["+"], line.content, new_line, line.filename, False, changed["+"], states["+"])
+    end_hunk()
 
     return DiffArrays(
         removed=tuple(changed["-"]),
@@ -107,8 +130,11 @@ def _feed(
         filename=filename,
         changed=changed,
     )
-    if array is None:
-        return
+    if array is not None:
+        _keep(array, changed_arrays, state_arrays)
+
+
+def _keep(array: ParsedArray, changed_arrays: list[ParsedArray], state_arrays: list[ParsedArray]) -> None:
     state_arrays.append(array)
     if array.changed:
         changed_arrays.append(array)

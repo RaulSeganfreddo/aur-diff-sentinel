@@ -1940,7 +1940,11 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
 class SourceUrlMergeRegressionTests(TempRootTestCase):
     """Array findings that whole-array comparison and the merge of both views must keep."""
 
-    def results(self, old: str, new: str) -> dict[str, list[tuple[object, ...]]]:
+    RULE_PREFIXES = ("source-", "dependency-", "array-")
+
+    def results(
+        self, old: str, new: str, prefixes: tuple[str, ...] = RULE_PREFIXES
+    ) -> dict[str, list[tuple[object, ...]]]:
         """Return array findings of ``--diff`` (``scan_diff_text``) and ``updates`` for one change."""
 
         def write(directory: Path, text: str) -> None:
@@ -1951,7 +1955,7 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
             return sorted(
                 (f.rule_id, f.severity.name, f.line_number, f.old_value, f.new_value)
                 for f in findings
-                if f.rule_id.startswith(("source-", "dependency-", "array-"))
+                if f.rule_id.startswith(prefixes)
             )
 
         write(self.root / "old", old)
@@ -1966,8 +1970,10 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
         self.assertFalse(result.analysis_incomplete)
         return {"--diff": summary(scan_diff_text(diff)), "updates": summary(result.findings)}
 
-    def assert_both_modes(self, old: str, new: str, expected: list[tuple[object, ...]]) -> None:
-        for mode, findings in self.results(old, new).items():
+    def assert_both_modes(
+        self, old: str, new: str, expected: list[tuple[object, ...]], prefixes: tuple[str, ...] = RULE_PREFIXES
+    ) -> None:
+        for mode, findings in self.results(old, new, prefixes).items():
             with self.subTest(mode=mode):
                 self.assertEqual(findings, sorted(expected))
 
@@ -2190,6 +2196,74 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
         new = "source=([0]=https://example.org/a-2.tar.gz [1]=fix.patch)\nsha256sums=([0]=123 [1]=def)\n"
 
         self.assert_both_modes(old, new, [])
+
+    LONG_DEPENDS = ("'glibc'", "'zlib'", "'curl'", "'xz'", "'bzip2'")
+    LONG_SOURCES = ("'https://good.example.org/a-1.tar.gz'", "'b.patch'", "'c.patch'", "'d.patch'", "'e.patch'")
+    LONG_SUMS = ("'aaa'", "'bbb'", "'ccc'", "'ddd'", "'eee'")
+
+    def long_pkgbuild(
+        self,
+        *,
+        depends: tuple[str, ...] = LONG_DEPENDS,
+        sources: tuple[str, ...] = LONG_SOURCES,
+        sums: tuple[str, ...] = LONG_SUMS,
+    ) -> str:
+        """Multi-line arrays (depends from line 4, source from 9, sha256sums from 14 by default)."""
+
+        def array(name: str, values: tuple[str, ...]) -> str:
+            return f"{name}=(" + "\n    ".join(values) + ")"
+
+        return "\n".join([
+            "pkgname=x", "pkgver=1", "pkgrel=1",
+            array("depends", depends), array("source", sources), array("sha256sums", sums),
+            "package() {", "  true", "}", "",
+        ])
+
+    def test_domain_change_at_the_top_of_an_array_closing_after_the_hunk_is_reported(self) -> None:
+        new = self.long_pkgbuild(sources=("'https://evil.example.net/a-1.tar.gz'", *self.LONG_SOURCES[1:]))
+
+        self.assert_both_modes(self.long_pkgbuild(), new, [
+            ("source-domain-changed", "HIGH", 9, "https://good.example.org/a-1.tar.gz",
+             "https://evil.example.net/a-1.tar.gz"),
+        ])
+
+    def test_skip_at_the_top_of_a_checksum_array_closing_after_the_hunk_is_reported(self) -> None:
+        new = self.long_pkgbuild(sums=("'SKIP'", *self.LONG_SUMS[1:]))
+
+        self.assert_both_modes(self.long_pkgbuild(), new, [
+            ("checksum-skip-added", "HIGH", 14, "aaa", "SKIP"),
+        ], prefixes=(*self.RULE_PREFIXES, "checksum-"))
+
+    def test_dependency_added_at_the_top_of_an_array_closing_after_the_hunk_is_reported(self) -> None:
+        new = self.long_pkgbuild(depends=("'glibc'", "'evil-dep'", *self.LONG_DEPENDS[1:]))
+
+        self.assert_both_modes(self.long_pkgbuild(), new, [
+            ("dependency-added", "LOW", 5, None, "evil-dep"),
+        ])
+
+    def test_array_never_closed_keeps_the_findings_of_dropping_it(self) -> None:
+        # The diff cannot tell an array the hunk cuts from one never closed, so both readings are kept.
+        old = "source=('https://good.example.org/a.tar.gz')\nsha256sums=('abc')\n"
+        new = "source=('https://good.example.org/a.tar.gz')\nsha256sums=('abc'\n"
+
+        self.assertIn(
+            ("checksum-array-removed", "HIGH", 2, "sha256sums", None),
+            self.results(old, new, prefixes=("checksum-",))["--diff"],
+        )
+
+    def test_array_cut_by_the_hunk_end_is_not_counted_or_searched_for_removals(self) -> None:
+        # The new checksum array is cut after four values; glibc moves to the end of a long depends.
+        bump = self.long_pkgbuild(
+            sources=("'https://good.example.org/a-2.tar.gz'", *self.LONG_SOURCES[1:]),
+            sums=("'fff'", *self.LONG_SUMS[1:]),
+        )
+        many = (*self.LONG_DEPENDS, "'a'", "'b'", "'c'", "'d'", "'e'")
+        moved = self.long_pkgbuild(depends=(*many[1:], many[0]))
+
+        for old, new in ((self.long_pkgbuild(), bump), (self.long_pkgbuild(depends=many), moved)):
+            with self.subTest(new=new):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                self.assert_both_modes(old, new, [], prefixes=(*self.RULE_PREFIXES, "checksum-"))
 
     def test_hash_inside_a_word_does_not_swallow_the_next_array(self) -> None:
         old = "depends=(foo#bar)\nsource=('https://good.example.org/a.tar.gz')\n"

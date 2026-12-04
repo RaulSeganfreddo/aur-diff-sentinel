@@ -4,6 +4,7 @@ import time
 import unittest
 
 from aur_diff_sentinel.pkgbuild_syntax import (
+    ArrayCollector,
     ArrayReader,
     collect_arrays_from_text,
     merge_array_assignments,
@@ -193,6 +194,41 @@ class BashArrayValueTests(unittest.TestCase):
         ])
 
         self.assertEqual(self.values(text), self.values(text, ArrayReader.LEGACY))
+
+
+class PartialArrayTests(unittest.TestCase):
+    """An array still open where a diff hunk ends is read up to its last complete word."""
+
+    @staticmethod
+    def flushed(reader: ArrayReader, *lines: str):
+        collector = ArrayCollector(reader=reader)
+        for number, line in enumerate(lines, start=1):
+            assert collector.feed(line, line_number=number, filename="PKGBUILD", changed=True) is None
+        return collector.flush()
+
+    def test_flush_returns_the_open_array_as_partial(self) -> None:
+        for reader in ArrayReader:
+            with self.subTest(reader=reader):
+                array = self.flushed(reader, "source=('a' 'b'", "    'c'")
+
+                self.assertTrue(array.partial)
+                self.assertEqual([value.value for value in array.values], ["a", "b", "c"])
+
+    def test_flush_drops_a_word_the_hunk_end_cuts(self) -> None:
+        cases = {
+            ("source=('a' 'b'", "    'c' 'd"): ["a", "b", "c"],
+            ("source=('a' 'b'", "    'c' d\\"): ["a", "b", "c"],
+            ("source=('a'", "    [0]=b [1"): ["b"],
+        }
+        for lines, expected in cases.items():
+            with self.subTest(lines=lines):
+                self.assertEqual([value.value for value in self.flushed(ArrayReader.BASH, *lines).values], expected)
+
+    def test_flush_without_an_open_array_returns_nothing(self) -> None:
+        collector = ArrayCollector(reader=ArrayReader.BASH)
+        self.assertIsNotNone(collector.feed("source=(a)", line_number=1, filename="PKGBUILD", changed=True))
+
+        self.assertIsNone(collector.flush())
 
 
 class SubscriptTests(unittest.TestCase):

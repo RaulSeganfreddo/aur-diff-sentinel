@@ -661,6 +661,9 @@ def find_checksum_count_mismatches(arrays: DiffArrays) -> list[Finding]:
 
 
 def _counts_differ(source_array: ParsedArray, checksum_array: ParsedArray) -> bool:
+    # A partial array is cut by the end of a diff hunk, so its count is unknown.
+    if source_array.partial or checksum_array.partial:
+        return False
     return bool(source_array.values) and bool(checksum_array.values) and (
         len(source_array.values) != len(checksum_array.values)
     )

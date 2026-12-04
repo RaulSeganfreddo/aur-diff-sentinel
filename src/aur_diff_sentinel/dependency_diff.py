@@ -121,7 +121,8 @@ def find_dependency_changes(
             continue
         findings.append(_new_dependency_finding(value, is_aur_package))
 
-    for value in arrays.removed_values:
+    # An array cut by the end of a diff hunk may hold a removed name further down.
+    for value in (value for array in arrays.removed if not array.partial for value in array.values):
         if not is_dependency_name(value.name) or not value.value:
             continue
         name = dependency_name(value.value)
