@@ -1559,6 +1559,132 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         self.assertEqual(self.array_findings(result, "build-tool-dependency-added"), [])
         self.assertEqual(self.array_findings(result, "dependency-moved"), [])
 
+    def split_package(self, *, a: str, b: str) -> tuple[str, ...]:
+        return ("package_a() {", f"    {a}", "}", "package_b() {", f"    {b}", "}")
+
+    def compact(self, pkgver: str, *tail: str) -> str:
+        # Only the dependency lines, so that every array sits in one diff hunk.
+        return self.pkgbuild(
+            pkgver, sources=(), sums=(), depends=(), optdepends=(), order=("source", "sha256sums"), tail=tail
+        )
+
+    def test_dependency_listed_in_two_groups_is_not_reported_as_moved_when_one_array_changes(self) -> None:
+        cases = {
+            "other-array-changes": (
+                ("depends=('foo')", "makedepends=('foo')"), ("depends=('foo')", "makedepends=('foo' 'bar')"),
+            ),
+            "arch-suffix-folds-to-the-same-group": (
+                ("depends=('foo')", "depends_x86_64=('foo')"), ("depends=('foo')", "depends_x86_64=('foo' 'bar')"),
+            ),
+        }
+        for name, (old_tail, new_tail) in cases.items():
+            with self.subTest(name=name):
+                result = self.review(
+                    self.compact("1.0", *old_tail), self.compact("1.1", *new_tail), srcinfo=self.SRCINFO
+                )
+
+                self.assertEqual(self.array_findings(result, "dependency-moved"), [])
+                self.assertEqual([f.new_value for f in self.array_findings(result, "dependency-added")], ["bar"])
+
+    def test_dependency_added_to_a_group_that_did_not_list_it_is_reported_as_moved(self) -> None:
+        result = self.review(
+            self.compact("1.0", "depends=('foo')", "makedepends=('bar')"),
+            self.compact("1.1", "depends=('foo')", "makedepends=('bar' 'foo')"),
+            srcinfo=self.SRCINFO,
+        )
+
+        self.assertEqual(
+            [(f.old_value, f.new_value) for f in self.array_findings(result, "dependency-moved")],
+            [("depends", "makedepends")],
+        )
+
+    def test_dependency_leaving_optdepends_is_reported_as_added_when_required_in_another_function(self) -> None:
+        result = self.review(
+            self.compact("1.0", *self.split_package(a="optdepends=('cargo: a')", b="depends=('cargo')")),
+            self.compact("1.1", *self.split_package(a="makedepends=('cargo')", b="depends=('cargo')")),
+            srcinfo=self.SRCINFO,
+        )
+
+        added = self.array_findings(result, "build-tool-dependency-added")
+        self.assertEqual(
+            [(f.filename, f.old_value, f.new_value, f.severity) for f in added],
+            [("PKGBUILD", "optdepends", "cargo", Severity.MEDIUM)],
+        )
+
+    def test_dependency_that_stays_optional_or_required_in_split_functions_is_not_reported_as_added(self) -> None:
+        cases = {
+            "optional-description-changes": (
+                self.split_package(a="optdepends=('cargo: a')", b="depends=('cargo')"),
+                self.split_package(a="optdepends=('cargo: b')", b="depends=('cargo')"),
+            ),
+            "required-stays-required": (
+                self.split_package(a="makedepends=('cargo')", b="depends=('cargo')"),
+                self.split_package(a="depends=('cargo')", b="depends=('cargo')"),
+            ),
+        }
+        for name, (old_tail, new_tail) in cases.items():
+            with self.subTest(name=name):
+                result = self.review(
+                    self.compact("1.0", *old_tail), self.compact("1.1", *new_tail), srcinfo=self.SRCINFO
+                )
+
+                self.assertEqual(self.array_findings(result, "build-tool-dependency-added"), [])
+
+    def test_srcinfo_dependency_leaving_optdepends_is_reported_as_added_with_several_pkgname_sections(self) -> None:
+        def srcinfo(first: str) -> str:
+            return f"pkgbase = example-bin\n\tpkgver = 1.0\npkgname = a\n\t{first}\npkgname = b\n\tdepends = cargo\n"
+
+        cases = {
+            "promoted": ("optdepends = cargo: a", "makedepends = cargo", 1),
+            "description-changes": ("optdepends = cargo: a", "optdepends = cargo: b", 0),
+            "required-stays-required": ("makedepends = cargo", "depends = cargo", 0),
+        }
+        for name, (old_line, new_line, expected) in cases.items():
+            with self.subTest(name=name):
+                result = self.review(
+                    self.pkgbuild("1.0"), self.pkgbuild("1.1"), srcinfo=srcinfo(old_line), new_srcinfo=srcinfo(new_line)
+                )
+
+                added = self.array_findings(result, "build-tool-dependency-added")
+                self.assertEqual([(f.filename, f.old_value) for f in added], [(".SRCINFO", "optdepends")] * expected)
+
+    def test_identical_pkgbuild_promotions_do_not_absorb_more_srcinfo_findings_than_they_report(self) -> None:
+        def srcinfo(*sections: tuple[str, int]) -> str:
+            body = "".join(f"pkgname = {name}\n" + "\tdepends_x86_64 = foo\n" * count for name, count in sections)
+            return f"pkgbase = example-bin\n\tpkgver = 1.0\n{body}"
+
+        result = self.review(
+            self.compact(
+                "1.0", "optdepends=('cargo: b' 'foo>=1: a')", "depends_x86_64=(", "  'foo'", "  'foo'", ")"
+            ),
+            self.compact("1.1", "depends_x86_64=('foo' 'foo')"),
+            srcinfo=srcinfo(("p0", 0), ("p1", 2)),
+            new_srcinfo=srcinfo(("p0", 2), ("p1", 2), ("p2", 2)),
+        )
+
+        found = [f for f in self.array_findings(result, "dependency-added") if f.new_value == "foo"]
+        # The two identical PKGBUILD findings are merged by `updates`: they may absorb only one .SRCINFO finding.
+        self.assertGreaterEqual(len(found), 4)
+
+    def test_srcinfo_promotion_is_not_consumed_by_a_pkgbuild_promotion_of_another_name(self) -> None:
+        srcinfo = "pkgbase = example-bin\n\tpkgver = 1.0\n\t{}\n"
+        result = self.review(
+            self.pkgbuild("1.0", optdepends=self.inserted(self.OPTDEPENDS, 4, "'zlib: compression'")),
+            self.pkgbuild("1.1", depends=self.inserted(self.DEPENDS, 4, "'zlib'")),
+            srcinfo=srcinfo.format("optdepends = cargo: plugins"),
+            new_srcinfo=srcinfo.format("makedepends = cargo"),
+        )
+
+        found = [
+            (f.filename, f.rule_id, f.new_value)
+            for f in result.findings
+            if f.rule_id in {"dependency-added", "build-tool-dependency-added"}
+        ]
+        self.assertCountEqual(
+            found,
+            [("PKGBUILD", "dependency-added", "zlib"), (".SRCINFO", "build-tool-dependency-added", "cargo")],
+        )
+
     def test_insertion_before_an_existing_skip_reports_the_shifted_skip_by_position(self) -> None:
         sources = self.replaced(self.SOURCES, 4, "'local.patch'")
         sums = self.replaced(self.SUMS, 4, "'SKIP'")

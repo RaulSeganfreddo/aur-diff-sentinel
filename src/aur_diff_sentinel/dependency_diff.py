@@ -86,6 +86,10 @@ def find_dependency_changes(
     findings: list[Finding] = []
     old_dependencies = dependency_values_by_name(arrays.old_state)
     old_groups = dependency_groups_by_name(old_dependencies)
+    old_listing_groups: dict[str, set[str]] = {}
+    for group, values in old_dependencies.items():
+        for value in values:
+            old_listing_groups.setdefault(dependency_name(value.value), set()).add(group)
     old_required = {
         dependency_name(value.value)
         for group, values in old_dependencies.items()
@@ -94,6 +98,8 @@ def find_dependency_changes(
     }
     new_dependencies = dependency_values_by_name(arrays.new_state)
     new_all = {dependency_name(value.value) for values in new_dependencies.values() for value in values}
+    old_optional = _optional_counts(old_dependencies)
+    new_optional = _optional_counts(new_dependencies)
 
     for value in arrays.added_values:
         if not is_dependency_name(value.name) or not value.value:
@@ -102,7 +108,7 @@ def find_dependency_changes(
         if name in old_groups:
             old_group = old_groups[name]
             new_group = dependency_group(value.name)
-            if old_group != new_group:
+            if new_group not in old_listing_groups[name]:
                 findings.append(
                     diff_finding(
                         rule_id="dependency-moved",
@@ -114,8 +120,11 @@ def find_dependency_changes(
                         new_value=new_group,
                     )
                 )
-            # A name that was only optional is a new required dependency.
-            if new_group == OPTIONAL_GROUP or name in old_required:
+            # A name that was only optional, or that left an optdepends array,
+            # is a new required dependency. Counts from a hunk-cut array may
+            # be short: that only adds findings.
+            left_optional = old_optional[name] > new_optional[name]
+            if new_group == OPTIONAL_GROUP or (name in old_required and not left_optional):
                 continue
             findings.append(_new_dependency_finding(value, is_aur_package, old_group=OPTIONAL_GROUP))
             continue
@@ -143,6 +152,10 @@ def find_dependency_changes(
     return findings
 
 
+def _optional_counts(dependencies: dict[str, list[ArrayValue]]) -> Counter[str]:
+    return Counter(dependency_name(value.value) for value in dependencies.get(OPTIONAL_GROUP, ()))
+
+
 def find_srcinfo_dependency_changes(
     text: str,
     *,
@@ -150,6 +163,8 @@ def find_srcinfo_dependency_changes(
 ) -> list[Finding]:
     added: list[ArrayValue] = []
     removed_names: dict[str | None, set[str]] = {}
+    removed_optional: Counter[tuple[str | None, str]] = Counter()
+    added_optional: Counter[tuple[str | None, str]] = Counter()
     # Names removed from, or left unchanged in, a required group of the file.
     old_required: dict[str | None, set[str]] = {}
 
@@ -162,12 +177,17 @@ def find_srcinfo_dependency_changes(
         )
         if value is None:
             continue
+        optional = dependency_group(value.name) == OPTIONAL_GROUP
         if line.change_type == "added":
             added.append(value)
+            if optional:
+                added_optional[(value.filename, dependency_name(value.value))] += 1
             continue
         if line.change_type == "removed":
             removed_names.setdefault(value.filename, set()).add(dependency_name(value.value))
-        if dependency_group(value.name) != OPTIONAL_GROUP:
+            if optional:
+                removed_optional[(value.filename, dependency_name(value.value))] += 1
+        if not optional:
             old_required.setdefault(value.filename, set()).add(dependency_name(value.value))
 
     findings: list[Finding] = []
@@ -175,8 +195,13 @@ def find_srcinfo_dependency_changes(
         name = dependency_name(value.value)
         old_group = None
         if name in removed_names.get(value.filename, set()):
-            # A name removed from optdepends only and added to a required group is new.
-            if dependency_group(value.name) == OPTIONAL_GROUP or name in old_required.get(value.filename, set()):
+            # A name removed from optdepends and added to a required group is new,
+            # unless it was also required and stays only required.
+            key = (value.filename, name)
+            left_optional = removed_optional[key] > added_optional[key]
+            if dependency_group(value.name) == OPTIONAL_GROUP or (
+                name in old_required.get(value.filename, set()) and not left_optional
+            ):
                 continue
             old_group = OPTIONAL_GROUP
         findings.append(_new_dependency_finding(value, is_aur_package, old_group=old_group))
@@ -217,11 +242,24 @@ def dedupe_srcinfo_dependency_findings(
     }
     # A formerly optional dependency covers one .SRCINFO finding of the same
     # rule, group and name, so it never hides an unrelated .SRCINFO addition.
+    # Identical PKGBUILD findings count once: ``updates`` merges them later.
     promoted = Counter(
-        (units[finding.filename], finding.rule_id, finding.severity, finding.message)
-        for finding in pkgbuild_added
-        if finding.old_value is not None
+        (units[filename], rule_id, severity, message)
+        for filename, rule_id, severity, message, _line, _old, _new in {
+            (
+                finding.filename,
+                finding.rule_id,
+                finding.severity,
+                finding.message,
+                finding.line_number,
+                finding.old_value,
+                finding.new_value,
+            )
+            for finding in pkgbuild_added
+            if finding.old_value is not None
+        }
     )
+
     kept: list[Finding] = []
     for finding in srcinfo_findings:
         if (units[finding.filename], finding.new_value) in pkgbuild_dependency_values:
