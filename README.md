@@ -205,7 +205,8 @@ analysis. Manual review is still required.
   changed arrays, as far as the parser can delimit them. An array whose opening
   line is inside the hunk but whose closing `)` is not is read up to the end of
   the hunk, without the source and checksum count check and without reporting
-  dependencies removed from it.
+  dependencies removed from it; a quoted value the hunk cuts is read only when
+  it starts with a URL whose host is complete.
 - Arrays are read twice, line by line with simple quoting and as a whole with
   Bash quoting, comments, line continuations and `[index]=` elements, and the
   findings of both readings are reported. When a `PKGBUILD` assigns an array

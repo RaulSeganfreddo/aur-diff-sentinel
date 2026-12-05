@@ -114,6 +114,10 @@ def _array_findings(
     findings = _findings_for_arrays(arrays.complete().by_filename(), is_aur_package)
     if partial and any(array.partial for array in (*arrays.old_state, *arrays.new_state)):
         findings = merge_array_findings(findings, _findings_for_arrays(arrays.by_filename(), is_aur_package))
+        if any(array.cut for array in (*arrays.old_state, *arrays.new_state)):
+            # A URL kept where a quote is cut may pair with another and hide what the reading without it reports.
+            uncut = collect_diff_arrays(text, reader=reader, partial=True, keep_cut=False)
+            findings = merge_array_findings(findings, _findings_for_arrays(uncut.by_filename(), is_aur_package))
     return findings
 
 

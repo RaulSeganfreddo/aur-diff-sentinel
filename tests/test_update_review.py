@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import difflib
 import subprocess
 import tempfile
 import time
+import unittest
 from difflib import SequenceMatcher
 from pathlib import Path
 from unittest.mock import patch
@@ -2993,3 +2995,81 @@ class LookalikePkgbuildUpdateReviewTests(TempRootTestCase):
             [f.rule_id for f in result.findings if f.rule_id.startswith(("source-", "checksum-", "https-"))],
             [],
         )
+
+
+class CutQuoteDiffTests(unittest.TestCase):
+    """In ``--diff`` a quote the hunk ends inside leaves the start of a URL visible; only a complete host is read."""
+
+    OLD = (
+        "source=(\n  'https://good.example/a.tar.gz'\n  'https://github.com/good/repo/a.tar.gz'\n"
+        "  b\n  c\n  d\n  e\n  f\n)\nsha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP)\n"
+    )
+
+    @staticmethod
+    def findings(old: str, new: str):
+        diff = "".join(
+            difflib.unified_diff(old.splitlines(True), new.splitlines(True), "a/PKGBUILD", "b/PKGBUILD")
+        )
+        return scan_diff_text(diff, filename="PKGBUILD")
+
+    def replaced(self, number: int, line: str) -> str:
+        lines = self.OLD.splitlines(True)
+        lines[number] = line
+        return "".join(lines)
+
+    def inserted(self, line: str) -> str:
+        lines = self.OLD.splitlines(True)
+        lines.insert(3, line)
+        return "".join(lines)
+
+    def test_added_url_cut_by_the_end_of_the_hunk_is_reported(self) -> None:
+        for quote in ("'", '"'):
+            with self.subTest(quote=quote):
+                findings = self.findings(self.OLD, self.inserted(f"  {quote}https://evil.example/x.sh\n"))
+
+                added = [finding for finding in findings if finding.rule_id == "source-url-added"]
+                # The newlines the open quote keeps, and the lines after the first, are not part of the URL read.
+                self.assertIn("https://evil.example/x.sh", {finding.new_value for finding in added})
+
+    def test_replaced_domain_and_owner_in_a_cut_url_are_reported(self) -> None:
+        domain = self.findings(self.OLD, self.replaced(1, "  'https://evil.example/a.tar.gz\n"))
+        owner = self.findings(self.OLD, self.replaced(2, "  'https://github.com/evil/repo/a.tar.gz\n"))
+
+        self.assertIn("source-domain-changed", {finding.rule_id for finding in domain})
+        self.assertIn("source-owner-changed", {finding.rule_id for finding in owner})
+
+    def test_url_cut_before_its_host_ends_or_by_a_continuation_is_not_read(self) -> None:
+        old = "source=(\n  'https://good.example/a.tar.gz'\n  b\n)\n"
+        cases = (
+            '  "https://exa\\\n',  # the continuation joins the next line to the host
+            '  "https://evil.example/x.sh\\\n',
+            "  'https://evil.example\n",  # no slash closes the host
+            "  [1]='https://evil.example/x.sh\n",  # a subscript
+            "  https://{evil,\"good}.example/x\n",  # a brace expansion runs before the quote is removed
+        )
+        for line in cases:
+            with self.subTest(line=line):
+                findings = self.findings(old, old.replace(")\n", line))
+
+                self.assertNotIn("source-domain-changed", {finding.rule_id for finding in findings})
+                values = [finding.new_value or "" for finding in findings]
+                self.assertFalse(any("evil" in value or "https://ex" in value for value in values))
+
+    def test_url_kept_on_the_old_side_does_not_hide_what_the_reading_without_it_reports(self) -> None:
+        # Only the Bash reading sees this URL: the old side leaves its double quote open, so its URL is cut and kept,
+        # and it shares a host with the new one that the new side closes. Paired, they say nothing; the reading that
+        # drops a cut URL, as before, still reports the new one as added.
+        old = "source=(\n  SKIP \"https://good.example/a.tar.gz' \n  ' unset -v 'b2sums[0]' https://x.org/y\\\n)\n"
+        new = "source=(\n  SKIP \"https://good.example/a.tar.gz' \n  b\n  ' unset -v 'b2sums[0]' https://x.org/y\\\n  \"\n"
+
+        findings = self.findings(old, new)
+
+        self.assertEqual({finding.rule_id for finding in findings}, {"source-url-added"})
+
+    def test_cut_word_that_both_sides_share_is_not_reported(self) -> None:
+        old = self.OLD.replace("  b\n", "  'https://same.example/x.sh\n  b\n")
+        new = old.replace("  e\n", "  e2\n")
+
+        findings = self.findings(old, new)
+
+        self.assertFalse(any("same.example" in (finding.new_value or "") for finding in findings))

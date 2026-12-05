@@ -32,6 +32,8 @@ ARRAY_START_RE = re.compile(rf"^\s*({_ARRAY_NAMES})\s*(\+?=)\s*(.*)$")
 _ARRAY_NAME_RE = re.compile(_ARRAY_NAMES)
 # An array name followed by a subscript or an assignment operator, outside a ``${...}`` or ``$name``.
 _QUOTE_CHARS_RE = re.compile(r"[\\'\"]")
+# The start of a URL up to the ``/`` that ends its host: what a word cut by the end of a hunk must show to be read.
+_CUT_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s]+/")
 # What a word needs to spell something else: ``$'`` or ``$"``, or a ``{`` that is no ``${``.
 _SPELLING_RE = re.compile(r"\$['\"]|(?<!\$)\{|(?<=\\\$)\{")
 # The characters that end a word of a command line (see ``_word_end``), and a word without any that quote or expand.
@@ -249,6 +251,8 @@ class ParsedArray:
     # Read only up to the end of a diff hunk: the closing ``)`` lies outside it,
     # so the values are a prefix of the array (see ``ArrayCollector.flush``).
     partial: bool = False
+    # The last word of a partial array is one the hunk end cut inside quotes, and it is read up to there.
+    cut: bool = False
     # The first word whose brace expansion is cut short by a limit (see ``expand_braces``): it is read
     # as written, or as the first and last of a numeric sequence.
     oversized: ArrayValue | None = None
@@ -280,6 +284,9 @@ class _ArrayBlock:
     next_state: LineState = LINE_START
     reader: ArrayReader = ArrayReader.LEGACY
     partial: bool = False
+    # With ``partial``, whether a URL left open inside quotes is read up to the end of the lines (see ``_cut_url_is_known``).
+    keep_cut: bool = True
+    cut: bool = False
     # The first line from the value's ``(``, when the assignment does not start the line.
     first_text: str | None = None
 
@@ -373,18 +380,21 @@ class ArrayCollector:
             reader=self.reader,
         )
 
-    def flush(self) -> ParsedArray | None:
+    def flush(self, *, keep_cut: bool = True) -> ParsedArray | None:
         """Return the array still open, read up to the last line fed, and reset.
 
         The array is marked ``partial``: its values are those of the lines fed,
         without a last word the end of those lines cuts (an open quote, a line
-        continuation or an open subscript).
+        continuation or an open subscript). With ``keep_cut`` that word is kept
+        when the quote it is in is open and it starts with a URL whose host is
+        complete (see ``_cut_url_is_known``), and the array is marked ``cut``.
         """
         block = self.active
         if block is None:
             return None
         self.active = None
         block.partial = True
+        block.keep_cut = keep_cut
         return _parsed_array(block, self.budget)
 
     def _finish(self) -> ParsedArray:
@@ -467,10 +477,11 @@ def merge_array_assignments(
                 offset = len(values)
                 values.extend(replace(value, index=offset + value.index) for value in assignment.values)
         partial = any(assignment.partial for assignment in appended)
+        cut = any(assignment.cut for assignment in appended)
         oversized = next((assignment.oversized for assignment in appended if assignment.oversized), None)
         spent = next((assignment.spent for assignment in appended if assignment.spent), None)
         merged[array_key] = replace(
-            array, values=tuple(values), elements=elements, partial=partial, oversized=oversized,
+            array, values=tuple(values), elements=elements, partial=partial, cut=cut, oversized=oversized,
             spent=spent, spent_words=sum(assignment.spent_words for assignment in appended),
         )
     return merged
@@ -578,6 +589,7 @@ def _parsed_array(block: _ArrayBlock, budget: ExpansionBudget) -> ParsedArray:
         end_line_number=block.lines[-1][0],
         elements=elements,
         partial=block.partial,
+        cut=block.cut,
         oversized=oversized,
         spent=spent,
         spent_words=sum(word.spent for word in words),
@@ -790,7 +802,26 @@ def _bash_array_words(block: _ArrayBlock, total: ExpansionBudget) -> list[_Word]
     # Each line ends with a newline, so a partial array still in a word was cut inside it.
     if word is not None and (closed or not block.partial):
         end_word()
+    elif word is not None and block.keep_cut and _cut_url_is_known(word, quote, depth, block.lines[-1][1]):
+        # The quote keeps the newlines in the word: what follows the first one is other lines of the hunk, not the URL.
+        del word[word.index("\n") :]
+        end_word()
+        block.cut = True
     return words
+
+
+def _cut_url_is_known(word: list[str], quote: str | None, depth: int, last_line: str) -> bool:
+    """Whether a word left open by the end of a partial array starts with a URL whose host is complete.
+
+    Inside quotes the text read so far is a prefix of the value Bash assigns, so a scheme and a host that a ``/`` closes
+    are exactly the ones the whole value has. A backslash that ends the last line, or text outside quotes, may
+    cut the host or the owner short, which would report a domain that was never added.
+    """
+    if quote not in {"'", '"'} or depth or not word or word[-1] != "\n" or len(last_line) - len(last_line.rstrip("\\")) & 1:
+        return False
+    if "{" in word:  # a brace expansion runs before the quote is removed, so the visible text may not be a prefix
+        return False
+    return _CUT_URL_RE.match("".join(word)) is not None
 
 
 class _Assignment(NamedTuple):

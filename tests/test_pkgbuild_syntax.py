@@ -629,6 +629,26 @@ class PartialArrayTests(unittest.TestCase):
             with self.subTest(lines=lines):
                 self.assertEqual([value.value for value in self.flushed(ArrayReader.BASH, *lines).values], expected)
 
+    def test_flush_keeps_a_url_the_hunk_end_cuts_inside_quotes_once_its_host_is_complete(self) -> None:
+        for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+            cases = {
+                ("source=('a'", "    'https://evil.example/x.sh"): ["a", "https://evil.example/x.sh"],
+                ("source=('a'", '    "git+https://evil.example/x.git'): ["a", "git+https://evil.example/x.git"],
+                # The newline that the open quote keeps in the word ends the URL read: the lines after it are not its.
+                ("source=('a'", "    'https://evil.example/x.sh", "    more"): ["a", "https://evil.example/x.sh"],
+                # The host or the owner may be cut, or the line may go on, or the word is no plain URL.
+                ("source=('a'", "    'https://evil.example"): ["a"],
+                ("source=('a'", '    "https://evil.example/x.sh\\'): ["a"],
+                ("source=('a'", "    https://evil.example/x.sh\\"): ["a"],
+                ("source=('a'", "    [1]='https://evil.example/x.sh"): ["a"],
+                ("source=('a'", "    x='https://evil.example/x.sh"): ["a"],
+                ("source=('a'", "    '"): ["a"],
+                ("source=('a'", "    https://{evil,\"good}.example/x"): ["a"],
+            }
+            for lines, expected in cases.items():
+                with self.subTest(reader=reader, lines=lines):
+                    self.assertEqual([value.value for value in self.flushed(reader, *lines).values], expected)
+
     def test_flush_without_an_open_array_returns_nothing(self) -> None:
         collector = ArrayCollector(reader=ArrayReader.BASH)
         self.assertEqual(len(collector.feed("source=(a)", line_number=1, filename="PKGBUILD", changed=True)), 1)

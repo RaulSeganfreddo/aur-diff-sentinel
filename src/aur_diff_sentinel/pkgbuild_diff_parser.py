@@ -88,11 +88,14 @@ def collect_diff_arrays(
     *,
     reader: ArrayReader = ArrayReader.LEGACY,
     partial: bool = False,
+    keep_cut: bool = True,
 ) -> DiffArrays:
     """Collect the arrays of the PKGBUILD hunks of a unified diff.
 
     An array whose closing ``)`` lies after the end of its hunk is dropped, or
     with ``partial`` read up to the end of the hunk and marked ``partial``.
+    With ``keep_cut``, a URL that the hunk end leaves inside quotes is kept
+    when its host is complete (see ``ArrayCollector.flush``).
     """
     changed: dict[str, list[ParsedArray]] = {"-": [], "+": []}
     states: dict[str, list[ParsedArray]] = {"-": [], "+": []}
@@ -103,7 +106,7 @@ def collect_diff_arrays(
         for sign, collector in collectors.items():
             if not partial:
                 collector.reset()
-            elif (array := collector.flush()) is not None:
+            elif (array := collector.flush(keep_cut=keep_cut)) is not None:
                 _keep(array, changed[sign], states[sign])
 
     for line in iter_diff_lines(text):
