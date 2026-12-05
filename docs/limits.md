@@ -1,0 +1,83 @@
+# Detailed limits
+
+This page lists the limits of the readers and comparisons behind the short
+[Limits](../README.md#limits) section of the README. It is a record of what the
+tool cannot see or can misreport, not a promise of coverage.
+
+No findings means only that no configured patterns were detected in the available
+analysis. Manual review is still required.
+
+- The scanner uses regexes and lightweight context, not a full Bash parser;
+  it can produce false positives and miss subtle or obfuscated behavior.
+- Source, checksum, and dependency comparisons support limited metadata syntax.
+- Some shell constructs can be missed: a diff that changes only one line of a
+  multi-line (`\`) command, here-documents, and pipelines nested in a
+  substitution such as `x=$(curl … | bash)`.
+- In `--diff` mode, function context comes only from the lines inside each hunk;
+  `updates` uses the full candidate file.
+- In `--diff` mode, a value inside a long multi-line array whose opening line is
+  outside the hunk context is not compared; `updates` widens the context to whole
+  changed arrays, as far as the parser can delimit them. An array whose opening
+  line is inside the hunk but whose closing `)` is not is read up to the end of
+  the hunk, without the source and checksum count check and without reporting
+  dependencies removed from it; a quoted value the hunk cuts is read only when
+  it starts with a URL whose host is complete.
+- Arrays are read twice, line by line with simple quoting and as a whole with
+  Bash quoting, comments, line continuations and `[index]=` elements, and the
+  findings of both readings are reported. When a `PKGBUILD` assigns an array
+  other than at the start of a line (after `;`, `&&`, `then` or `{`, after
+  `declare`, `local` or `export`, or after another array on the same line) or
+  assigns a single element such as `source[0]=…`, a third reading also finds
+  those assignments, one line at a time, and its findings are added. No reading
+  sees an assignment inside `$(…)` or `${ …; }`, through `eval`, `alias`, `trap`
+  or `bash -c`, or in text that spans several lines; `printf -v`, `read -a`,
+  `mapfile`, `unset`, a `for` loop, `${name:=…}` (also inside a comment or
+  quotes) and name references are reported as `array-assigned-indirectly` for
+  manual review, also when the name is only known at runtime (but `unset`
+  only for a name written out), but not when the command or its option is
+  spelled at runtime (`$cmd -a "$name"`, `printf $opt …`). A
+  single element is read only up to the end of its line. Bash
+  computes a subscript that is not a decimal number, such as `[i]=`, when the
+  `PKGBUILD` runs: such an array is read in file order and reported as
+  `array-subscript-unresolved` for manual review. No reading sees shell state
+  outside the arrays, such as an array opener inside a string or text glued to
+  the closing parenthesis, and when the readings disagree the same entry can be
+  reported under several rules.
+- The two Bash readings expand braces (`{a,b}`, `{1..3}`) and decode `$'…'` and
+  `$"…"` where Bash does: in the words of `name=(…)`, `name+=(…)` and
+  `declare name=(…)`, and in the arguments of `declare`, `typeset`, `local`,
+  `export` and `readonly`, but not in a plain `name=…` or `name[i]=…` assignment
+  or a `[i]=…` word of an array. The line by line reading does neither, so for a
+  word such as `{a,b}` it still counts one entry (and a source and checksum
+  count can differ between the readings). The readings also expand braces in a
+  quoted `declare 'name=(…)'` argument and in `readonly name=…`, where Bash does
+  not, so they can report entries that Bash never assigns.
+  The translation of `$"…"` is not modelled, and a carriage return ends a word
+  in the readings, while Bash keeps it in the word. The expansions of one array
+  (or of one command line) are limited to about 10,000 words and 1 MB, and those
+  of a whole file to about the same in total; beyond either limit a word is read
+  as written (a numeric sequence over the per-array limit as its first and last
+  value) and reported as `array-expansion-too-large` for manual review. Words
+  read as written only because the file's total was used up are reported once
+  per file, on the first of them, with their count. In `--diff` and `updates`,
+  an array read this way is also reported when a source or checksum array of
+  its file changes, even if its own lines do not.
+- Checksum entries are compared by position, so an entry inserted before an
+  existing `SKIP` reports that `SKIP` as added. Each `SKIP` is also matched to
+  the source it now covers, so the same change can be reported on two lines,
+  and an unchanged `SKIP` is reported when its source is new or changed.
+- Every source URL of a changed array is compared, so inserting one entry also
+  reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
+  An override elsewhere could have left them ineffective in the baseline, which
+  the text alone cannot rule out. Changed URLs are paired by position, so
+  removing one entry can report a domain change between unrelated entries, even
+  to a host the array already used.
+- `updates` also compares each array's effective value over the whole file (the
+  last `=` plus the `+=` after it), so removing or reordering an override is
+  reported even when the array lines are unchanged. Assignments count in file
+  order, including those in functions that never run, and this comparison does
+  not report dependency group changes or removals. In `--diff` mode, only the
+  diff is available, so such a change can go unreported.
+- `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
+- Downloaded archives and upstream binaries are not inspected. A matching checksum
+  does not establish that their contents are trustworthy.
