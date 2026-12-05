@@ -225,7 +225,9 @@ analysis. Manual review is still required.
   `export` and `readonly`, but not in a plain `name=…` or `name[i]=…` assignment
   or a `[i]=…` word of an array. The line by line reading does neither, so for a
   word such as `{a,b}` it still counts one entry (and a source and checksum
-  count can differ between the readings).
+  count can differ between the readings). The readings also expand braces in a
+  quoted `declare 'name=(…)'` argument and in `readonly name=…`, where Bash does
+  not, so they can report entries that Bash never assigns.
   The translation of `$"…"` is not modelled, and a carriage return ends a word
   in the readings, while Bash keeps it in the word. The expansions of one array
   (or of one command line) are limited to about 10,000 words and 1 MB, and those
