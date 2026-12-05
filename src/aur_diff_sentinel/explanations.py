@@ -129,6 +129,18 @@ EXPLANATIONS: dict[str, Explanation] = {
         inspect="Work out by hand the entries the word expands to and check every source among them.",
         summary="array brace expansion too large",
     ),
+    "array-assigned-indirectly": Explanation(
+        what=(
+            "A line may assign a source, checksum or dependency array through a command such as read, printf -v, "
+            "mapfile, a name reference, a for loop or ${name:=...}, or through a name or option only known at run time."
+        ),
+        why=(
+            "Such an assignment is not read as an array: the entries it may add or replace are not in the text, "
+            "so the sources, checksums or dependencies the package uses cannot be told from the PKGBUILD alone."
+        ),
+        inspect="Work out by hand what the command assigns to the array and check every source and checksum it holds.",
+        summary="array assigned indirectly",
+    ),
     # -- source_checksum_diff.py --
     "source-url-added": Explanation(
         what="A new source URL was added to the PKGBUILD.",

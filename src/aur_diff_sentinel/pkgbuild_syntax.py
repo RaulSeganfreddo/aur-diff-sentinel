@@ -921,6 +921,8 @@ _COMMAND_BLANKS = frozenset(" \t\r")
 _COMMAND_OPERATORS = frozenset(";&|()")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _REDIRECTION_RE = re.compile(r"[0-9]*(?:&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)-?")
+# ``{fd}< file``: a redirection that opens a file descriptor into the variable ``fd``.
+_VARIABLE_REDIRECTION_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}" + _REDIRECTION_RE.pattern)
 
 
 def _command_assignments(
@@ -1066,6 +1068,152 @@ def _command_assignments(
             after_wrapper = after_wrapper and mode is _CommandMode.COMMAND and name not in _COMMAND_KEYWORDS
         index = end
     yield from deferred
+
+
+def command_words(content: str, assigned: list[str] | None = None) -> Iterator[list[str]]:
+    """Yield the commands of ``content`` as the raw words from the name of each on.
+
+    Commands are found as ``_command_assignments`` finds them (and the mode
+    machine is mirrored here, not shared, so that the readers stay as they
+    are): after ``;``, ``&``, ``|``, ``(``, ``)``, ``{`` or ``}``, and after
+    prefix assignments, redirections, keywords, ``time`` and its options and
+    ``builtin`` or ``command``, none of which is yielded. The words are not
+    quote-removed or expanded: a command name that braces or ``$'...'`` spell
+    only comes out once the caller expands it, and so does a ``builtin`` or
+    ``command`` it spells. The rest of the line is not read after a ``#`` that
+    starts a word, a ``name[`` that the line does not close, or a compound
+    value it leaves open. The values of the prefix assignments, as written,
+    are added to ``assigned`` if it is given.
+    """
+    length = len(content)
+    index = 0
+    mode = _CommandMode.COMMAND
+    after_time = ""
+    after_wrapper = False
+    words: list[str] = []
+    while index < length:
+        char = content[index]
+        if char in _COMMAND_BLANKS:
+            index += 1
+            continue
+        if redirection := (_VARIABLE_REDIRECTION_RE.match(content, index) or _REDIRECTION_RE.match(content, index)):
+            index = redirection.end()
+            while index < length and content[index] in _COMMAND_BLANKS:
+                index += 1
+            index = max(_word_end(content, index)[0], index)
+            continue
+        if char in _COMMAND_OPERATORS:
+            if words:
+                yield words
+            words, mode = [], _CommandMode.COMMAND
+            index += 1
+            continue
+        if char == "#":
+            break
+        if mode is _CommandMode.COMMAND:
+            name_match = _IDENTIFIER_RE.match(content, index)
+            if name_match is not None and content.startswith("[", name_match.end()):
+                closing = _subscript_end(content, name_match.end())
+                if closing is None:
+                    break
+                if not content.startswith(("=", "+="), closing + 1):
+                    # Not an assignment: the word goes on after the subscript, and names the command.
+                    end = max(_word_end(content, closing + 1)[0], closing + 1)
+                    words, mode, after_time = [content[index:end]], _CommandMode.ARGUMENTS, ""
+                    index = end
+                    continue
+            assignment = _assignment_word(content, index)
+            if assignment is not None:
+                value_start = assignment[3]
+                if content.startswith("(", value_start):
+                    closing = _compound_end(content, value_start)
+                    if closing is None:
+                        break
+                    index = max(_word_end(content, closing + 1)[0], closing + 1)
+                else:
+                    index = _word_end(content, value_start)[0]
+                    if assigned is not None:
+                        assigned.append(content[value_start:index])
+                continue
+        end = max(_word_end(content, index)[0], index + 1)
+        word = content[index:end]
+        if mode in {_CommandMode.DECLARATION, _CommandMode.EXPORT}:
+            # An unquoted ``name=(`` opens a compound value, which is no command.
+            assignment = _assignment_word(word, 0)
+            words.append(word)
+            if assignment is not None and assignment[3] == len(word) and content.startswith("(", end):
+                closing = _compound_end(content, end)
+                if closing is None:
+                    break
+                end = max(_word_end(content, closing + 1)[0], closing + 1)
+        elif word in {"{", "}"}:
+            if words:
+                yield words
+            words, mode = [], _CommandMode.COMMAND
+        elif mode is _CommandMode.COMMAND:
+            # Quotes do not hide a builtin's name, but they do a keyword's.
+            name = _remove_quotes(word)
+            time_option = (after_time == "time" and word == "-p") or (after_time != "" and word == "--")
+            if name in _DECLARATION_BUILTINS:
+                mode = _DECLARATION_BUILTINS[name]
+                words = [word]
+            elif name in _COMMAND_WRAPPERS or (after_wrapper and name.startswith("-")):
+                after_wrapper = True
+            elif word not in _COMMAND_KEYWORDS and not time_option:
+                mode = _CommandMode.ARGUMENTS
+                words = [word]
+            after_time = word if word == "time" or (time_option and word == "-p") else ""
+            after_wrapper = after_wrapper and mode is _CommandMode.COMMAND and name not in _COMMAND_KEYWORDS
+        else:
+            words.append(word)
+        index = end
+    if words:
+        yield words
+
+
+_NESTED_IN_SUBSCRIPT_RE = re.compile(r"\$[({]|`")
+
+
+def parameter_assignments(content: str) -> Iterator[str]:
+    """Yield the target (``name`` or ``name[subscript]``) of each ``${target=...}`` or ``${target:=...}`` in ``content``.
+
+    Only an array name that the readers track is a target.
+
+    Such an expansion assigns the variable when it is unset or, with ``:``,
+    empty. It is looked for as text, anywhere in the line: no quote, comment or
+    nesting is read, because Bash reads them in ways a line cannot follow (a
+    ``#`` or a quote inside ``$(…)``, a ``}`` in a ``case`` pattern). So it is
+    also found in a comment or in single quotes, which only adds findings.
+    Subscripts are read up to a limit in all, and one beyond it is reported as
+    the name alone.
+    """
+    length = len(content)
+    work = 4 * length + 1024  # what the subscripts may take to read in all, so that the cost stays linear
+    index = content.find("${")
+    # Where the last ``]=`` or ``]:=`` is: one search for all the subscripts.
+    last_assigning = max(content.rfind("]="), content.rfind("]:=")) if index >= 0 else -1
+    while index >= 0:
+        name = _IDENTIFIER_RE.match(content, index + 2)
+        # Only the name of an array is looked for, so that no other subscript is read.
+        if name is not None and _ARRAY_NAME_RE.fullmatch(name.group()):
+            position = name.end()
+            if content.startswith("[", position):
+                closing = _subscript_end(content, position)
+                work -= (length if closing is None else closing) - position
+                if work < 0:
+                    # Too many subscripts, or too long: Bash may assign any of them.
+                    yield name.group()
+                    return
+                if closing is None or (
+                    _NESTED_IN_SUBSCRIPT_RE.search(content, position, closing) and last_assigning > position
+                ):
+                    # ``${source[$(: ])0]=x}``: a ``]`` inside ``$(…)``, a backquote or ``${…}`` ends the subscript
+                    # in the line as read here, not in Bash. A later ``]=`` or ``]:=`` may be the one that does.
+                    yield name.group()
+                position = -1 if closing is None else closing + 1
+            if position >= 0 and content.startswith(("=", ":="), position):
+                yield content[index + 2 : position]
+        index = content.find("${", index + 2)
 
 
 def _compound_end(content: str, start: int) -> int | None:
@@ -1346,6 +1494,12 @@ def is_checksum_name(name: str) -> bool:
 
 def is_dependency_name(name: str) -> bool:
     return DEPENDENCY_ARRAY_RE.match(name) is not None
+
+
+def is_array_target(text: str) -> bool:
+    """Whether ``text`` names an array the readers track, or an element of one: ``source`` or ``sha256sums_x86_64[1]``."""
+    name, bracket, rest = text.partition("[")
+    return _ARRAY_NAME_RE.fullmatch(name) is not None and (not bracket or rest.endswith("]"))
 
 
 def array_suffix(name: str) -> str:

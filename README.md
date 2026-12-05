@@ -160,9 +160,11 @@ Conservative regexes and lightweight context checks cover:
   checks every algorithm, so the strongest non-empty checksum array counts), and
   source/checksum count mismatches, with source context for VCS cases.
 - **Array syntax:** array subscripts that Bash computes when the `PKGBUILD` runs
-  (`array-subscript-unresolved`), and brace expansions larger than the tool
+  (`array-subscript-unresolved`), brace expansions larger than the tool
   reads, about 10,000 words or 1 MB for one array and about the same for a whole
-  file (`array-expansion-too-large`). Both are reported for manual review.
+  file (`array-expansion-too-large`), and arrays assigned through `read`,
+  `printf -v`, `mapfile`, a `for` loop, `${name:=…}` or a name reference
+  (`array-assigned-indirectly`). All are reported for manual review.
 - **Execution:** `eval`, shell indirection, sourced files, inline interpreters,
   downloaded or decoded content piped into shells, and network use during builds.
 - **System changes:** privilege commands, setuid/setgid permissions, writes
@@ -211,14 +213,19 @@ analysis. Manual review is still required.
   `declare`, `local` or `export`, or after another array on the same line) or
   assigns a single element such as `source[0]=…`, a third reading also finds
   those assignments, one line at a time, and its findings are added. No reading
-  sees an assignment inside `$(…)` or through `eval`, `printf -v`, `read -a`,
-  `mapfile`, a `for` loop, `${name:=…}` or a name reference, and a single
-  element is read only up to the end of its line. Bash computes a subscript that
-  is not a decimal number, such as `[i]=`, when the `PKGBUILD` runs: such an
-  array is read in file order and reported as `array-subscript-unresolved` for
-  manual review. No reading sees shell state outside the arrays, such as an
-  array opener inside a string or text glued to the closing parenthesis, and
-  when the readings disagree the same entry can be reported under several rules.
+  sees an assignment inside `$(…)` or `${ …; }`, through `eval`, `alias`, `trap`
+  or `bash -c`, or in text that spans several lines; `printf -v`, `read -a`,
+  `mapfile`, a `for` loop, `${name:=…}` (also inside a comment or quotes) and
+  name references are reported as `array-assigned-indirectly` for manual review,
+  also when the name is only known at runtime, but not when the command or
+  its option is spelled at runtime (`$cmd -a "$name"`, `printf $opt …`). A
+  single element is read only up to the end of its line. Bash
+  computes a subscript that is not a decimal number, such as `[i]=`, when the
+  `PKGBUILD` runs: such an array is read in file order and reported as
+  `array-subscript-unresolved` for manual review. No reading sees shell state
+  outside the arrays, such as an array opener inside a string or text glued to
+  the closing parenthesis, and when the readings disagree the same entry can be
+  reported under several rules.
 - The two Bash readings expand braces (`{a,b}`, `{1..3}`) and decode `$'…'` and
   `$"…"` where Bash does: in the words of `name=(…)`, `name+=(…)` and
   `declare name=(…)`, and in the arguments of `declare`, `typeset`, `local`,

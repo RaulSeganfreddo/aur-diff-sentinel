@@ -7,6 +7,7 @@ from aur_diff_sentinel.command_analysis import (
     is_js_package_manager_command,
     uses_js_package_manager,
 )
+from aur_diff_sentinel.indirect_arrays import array_assigned_indirectly
 from aur_diff_sentinel.models import Rule, Severity, SourceLine
 from aur_diff_sentinel.shell_analysis import (
     SHELL_INTERPRETERS,
@@ -233,6 +234,10 @@ def _source_command(line: SourceLine) -> bool:
     return bool(argument) and not argument.startswith("#") and not argument.startswith("=")
 
 
+def _array_assigned_indirectly(line: SourceLine) -> bool:
+    return array_assigned_indirectly(line.content)
+
+
 RULES: list[Rule] = [
     Rule.regex(
         id="eval-used",
@@ -331,5 +336,12 @@ RULES: list[Rule] = [
         matcher=_writes_outside_pkgdir,
         message="Command may write outside $pkgdir",
         hint="Package files should normally be staged under $pkgdir.",
+    ),
+    Rule.contextual(
+        id="array-assigned-indirectly",
+        severity=Severity.MEDIUM,
+        matcher=_array_assigned_indirectly,
+        message="Array may be assigned through a command the tool cannot follow",
+        hint="The sources, checksums or dependencies it may hold cannot be read statically and must be checked by hand.",
     ),
 ]

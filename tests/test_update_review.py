@@ -600,6 +600,18 @@ class UpdateWorkflowTests(TempRootTestCase):
         self.assertIn("no update diff was reviewed", " ".join(result.reviews[0].notes).lower())
 
     @patch("aur_diff_sentinel.cache.find_commit_for_version", return_value=None)
+    def test_missing_baseline_scan_reports_an_array_assigned_indirectly(self, _history) -> None:
+        update = AurUpdate("example-bin", "1.0-1", "1.1-1")
+        cache = AurCache(self.root, fetcher=fixture_fetcher("1.1", "1", "read -ra source < extra.list"))
+
+        result = review_updates([update], cache)
+
+        self.assertEqual(
+            [(f.severity, f.line_number) for f in result.findings if f.rule_id == "array-assigned-indirectly"],
+            [(Severity.MEDIUM, 4)],
+        )
+
+    @patch("aur_diff_sentinel.cache.find_commit_for_version", return_value=None)
     def test_missing_baseline_scans_hook_and_custom_install_files(self, _history) -> None:
         cases = (
             (
@@ -2135,6 +2147,18 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
         for mode, findings in self.results(old, new, prefixes).items():
             with self.subTest(mode=mode):
                 self.assertEqual(findings, sorted(expected))
+
+    def test_array_assigned_indirectly_is_reported_in_both_modes(self) -> None:
+        old = "pkgname=x\npkgver=1\npkgrel=1\nsource=('a.tar.gz')\n"
+        new = old + "read -ra source < extra.list\n"
+
+        self.assert_both_modes(old, new, [("array-assigned-indirectly", "MEDIUM", 5, None, None)])
+
+    def test_array_assigned_indirectly_in_unchanged_lines_is_not_reported_by_the_diff(self) -> None:
+        old = "pkgname=x\npkgver=1\npkgrel=1\nsource=('a.tar.gz')\nread -ra source < extra.list\n"
+        new = old.replace("pkgver=1", "pkgver=2")
+
+        self.assert_both_modes(old, new, [])
 
     PAYLOAD = "https://github.com/attacker/payload/archive/x.tar.gz"
 
