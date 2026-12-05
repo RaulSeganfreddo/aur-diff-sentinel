@@ -2418,6 +2418,22 @@ class ArrayAssignedIndirectlyTests(unittest.TestCase):
             "read -a source < f", "read -a source <<< 'a b'", "echo a | read -a source",
         ])
 
+    def test_unset_of_a_tracked_array_or_element(self) -> None:
+        self.assert_fires([
+            "unset sha256sums", "unset source", "unset -v b2sums", "unset -v 'b2sums[0]'", "unset source[1]",
+            "unset -n source", "unset -- source", "unset depends makedepends", "unset foo source", "unset -v foo source",
+            "builtin unset source", "command unset sha256sums_x86_64", "unset {source,x}", "unset so{urce,}",
+            "unset source_file",  # any suffix, as for the readers
+            "true; unset source", "f() { unset source; }", "if x; then unset sha256sums; fi", "unset -v -- source",
+            "unset -$f source", "unset -${f}v source", 'unset "-$f" source', "unset -${f:-v} source", "unset -f -$x source",
+        ])
+
+    def test_unset_of_something_else_is_silent(self) -> None:
+        self.assert_silent([
+            "unset foo", "unset -f source", "unset -f -- source", "unset -fv source", "unset -vf source", "unset", "unset -v", "unset PATH", "unset _srcdir",
+            "unset sources", "unset 'sou[1]'", "echo unset source", "unset_source=1", "unset \"$name\"", "unset ${name}",
+        ])
+
     def test_printf_forms(self) -> None:
         self.assert_fires([
             "printf -v source %s x", "printf -vsource %s x", "printf -v 'source[1]' %s x",
@@ -2624,7 +2640,7 @@ class ArrayAssignedIndirectlyTests(unittest.TestCase):
             'read -r line < "$file"', 'read -r line <<< "$x"', "read -a lines", "printf '%s\\n' source",
             "printf -v 'line$x' x", "printf -v line\\$x x", "read -r $'line'", "mapfile -t $'lines'", "read -r 'li*ne'",
             "read -r line[0]", "declare -a source=(a b)", "source=(a b)", "declare +n source",
-            "export -n source", "export source", "readonly source", "unset source", "eval foo",
+            "export -n source", "export source", "readonly source", "eval foo",
             "cmd -a source", "read x -- y", "while read -r line; do :; done < f", "sources=(a b)", "read -a sources",
             "read -a mysource", "read -a Source", "read -a SOURCE", "declare -a x=(read -a source)",
             "local x=(read -a source)", "x=(read -a source)",

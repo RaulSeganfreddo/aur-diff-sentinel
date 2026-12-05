@@ -131,11 +131,11 @@ EXPLANATIONS: dict[str, Explanation] = {
     ),
     "array-assigned-indirectly": Explanation(
         what=(
-            "A line may assign a source, checksum or dependency array through a command such as read, printf -v, "
-            "mapfile, a name reference, a for loop or ${name:=...}, or through a name or option only known at run time."
+            "A line may assign or unset a source, checksum or dependency array through a command such as read, printf -v, "
+            "mapfile, unset, a name reference, a for loop or ${name:=...}, or through a name or option only known at run time."
         ),
         why=(
-            "Such an assignment is not read as an array: the entries it may add or replace are not in the text, "
+            "Such a command is not read as an array: the entries it may add, replace or remove are not in the text, "
             "so the sources, checksums or dependencies the package uses cannot be told from the PKGBUILD alone."
         ),
         inspect="Work out by hand what the command assigns to the array and check every source and checksum it holds.",

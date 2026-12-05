@@ -341,7 +341,7 @@ RULES: list[Rule] = [
         id="array-assigned-indirectly",
         severity=Severity.MEDIUM,
         matcher=_array_assigned_indirectly,
-        message="Array may be assigned through a command the tool cannot follow",
+        message="Array may be assigned or unset through a command the tool cannot follow",
         hint="The sources, checksums or dependencies it may hold cannot be read statically and must be checked by hand.",
     ),
 ]

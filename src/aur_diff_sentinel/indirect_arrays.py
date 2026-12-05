@@ -72,8 +72,9 @@ def array_assigned_indirectly(content: str) -> bool:
     That is ``read``, ``printf -v``, ``mapfile``, ``readarray``, a name
     reference made with ``declare -n`` and its kin, ``for`` and ``select``
     naming the array, or ``${name=...}`` and ``${name:=...}`` anywhere in the
-    line. For all but the last two, a name that only running the script
-    makes known (``read -a "$name"``) is reported too. Any suffix matches, as
+    line; and ``unset`` of such an array or of one of its elements. For all
+    but the last three, a name that only running the script makes known
+    (``read -a "$name"``) is reported too. Any suffix matches, as
     for the readers, so ``read -r source_file`` is reported as well.
     """
     content = content.replace("\x00", "")  # Bash drops it from the script
@@ -138,6 +139,13 @@ def _assigns_array(raw_words: list[str]) -> bool:
             or (_leading_dynamic(arguments) >= 0 and bool(operands))
             # ``local r=read``: the variable names a command.
             or any(_names_command(word) for word in operands)
+        )
+    if command == "unset":
+        # A name that only the running script knows is left alone, as for ``unset "$name"`` in any script.
+        _values, flags, operands = _options(arguments, "")
+        # An option word with an expansion (``-$f``) may not be ``-f``, whatever letters it spells.
+        return ("f" not in flags or _dynamic_option(arguments)) and any(
+            word.oversized or is_array_target(word.text.partition("[")[0]) for word in operands
         )
     return False
 
