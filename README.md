@@ -159,6 +159,10 @@ Conservative regexes and lightweight context checks cover:
 - **Checksums:** skipped verification, removed arrays, weaker algorithms (makepkg
   checks every algorithm, so the strongest non-empty checksum array counts), and
   source/checksum count mismatches, with source context for VCS cases.
+- **Array syntax:** array subscripts that Bash computes when the `PKGBUILD` runs
+  (`array-subscript-unresolved`), and brace expansions larger than the tool
+  reads, about 10,000 words or 1 MB for one array and about the same for a whole
+  file (`array-expansion-too-large`). Both are reported for manual review.
 - **Execution:** `eval`, shell indirection, sourced files, inline interpreters,
   downloaded or decoded content piped into shells, and network use during builds.
 - **System changes:** privilege commands, setuid/setgid permissions, writes
@@ -215,6 +219,23 @@ analysis. Manual review is still required.
   manual review. No reading sees shell state outside the arrays, such as an
   array opener inside a string or text glued to the closing parenthesis, and
   when the readings disagree the same entry can be reported under several rules.
+- The two Bash readings expand braces (`{a,b}`, `{1..3}`) and decode `$'…'` and
+  `$"…"` where Bash does: in the words of `name=(…)`, `name+=(…)` and
+  `declare name=(…)`, and in the arguments of `declare`, `typeset`, `local`,
+  `export` and `readonly`, but not in a plain `name=…` or `name[i]=…` assignment
+  or a `[i]=…` word of an array. The line by line reading does neither, so for a
+  word such as `{a,b}` it still counts one entry (and a source and checksum
+  count can differ between the readings).
+  The translation of `$"…"` is not modelled, and a carriage return ends a word
+  in the readings, while Bash keeps it in the word. The expansions of one array
+  (or of one command line) are limited to about 10,000 words and 1 MB, and those
+  of a whole file to about the same in total; beyond either limit a word is read
+  as written (a numeric sequence over the per-array limit as its first and last
+  value) and reported as `array-expansion-too-large` for manual review. Words
+  read as written only because the file's total was used up are reported once
+  per file, on the first of them, with their count. In `--diff` and `updates`,
+  an array read this way is also reported when a source or checksum array of
+  its file changes, even if its own lines do not.
 - Checksum entries are compared by position, so an entry inserted before an
   existing `SKIP` reports that `SKIP` as added. Each `SKIP` is also matched to
   the source it now covers, so the same change can be reported on two lines,

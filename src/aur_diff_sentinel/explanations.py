@@ -120,6 +120,15 @@ EXPLANATIONS: dict[str, Explanation] = {
         inspect="Work out by hand the values Bash assigns to the array and check every source among them.",
         summary="unreadable array subscript",
     ),
+    "array-expansion-too-large": Explanation(
+        what="An array word uses brace expansion that produces more entries than the tool reads.",
+        why=(
+            "Bash expands such a word into many entries, so the sources or checksums the array holds cannot be "
+            "told from the text alone: the word was read as written, or a numeric range as its first and last value."
+        ),
+        inspect="Work out by hand the entries the word expands to and check every source among them.",
+        summary="array brace expansion too large",
+    ),
     # -- source_checksum_diff.py --
     "source-url-added": Explanation(
         what="A new source URL was added to the PKGBUILD.",

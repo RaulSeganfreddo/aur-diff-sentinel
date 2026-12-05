@@ -9,6 +9,9 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayReader,
     array_readers,
     collect_arrays_from_text,
+    is_checksum_name,
+    is_dependency_name,
+    is_source_name,
     merge_array_assignments,
     physical_lines,
     unresolved_subscript,
@@ -129,6 +132,38 @@ class ArrayExtentTests(unittest.TestCase):
         )
 
 
+    def test_ansi_c_quote_keeps_a_parenthesis_and_a_quote_inside(self) -> None:
+        # In ``$'...'`` a backslash protects the quote, so the array goes on to the last line.
+        cases = {
+            "source=($'a\\')' b)\ndepends=(c)": [("source", 1, 1, ["a')", "b"]), ("depends", 2, 2, ["c"])],
+            "source=($'a\\'\n  b)'\n  c)": [("source", 1, 3, ["a'\n  b)", "c"])],
+            "source=($'a\\\\' b)": [("source", 1, 1, ["a\\", "b"])],
+            "source=($\"a)\" b)": [("source", 1, 1, ["a)", "b"])],
+            "source=(\"$'a)\" b)": [("source", 1, 1, ["$'a)", "b"])],
+            # A backslash joins ``$`` and the quote, as Bash removes it first.
+            "source=($\\\n'a\\')' b)": [("source", 1, 2, ["a')", "b"])],
+        }
+        for text, expected in cases.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(text=text, reader=reader):
+                    self.assertEqual(self.extents(text, reader), expected)
+
+
+    def test_a_dollar_pair_before_a_quote_does_not_start_ansi_c_quoting(self) -> None:
+        # ``$$`` is the process id, so ``$$'\'`` is it followed by the plain string ``\``, which a quote closes.
+        cases = {
+            "source=(a $$'\\')\ndepends=(c)": [("source", 1, 1, ["a", "$$\\"]), ("depends", 2, 2, ["c"])],
+            "source=(a $$\"b)\")\ndepends=(c)": [("source", 1, 1, ["a", "$$b)"]), ("depends", 2, 2, ["c"])],
+            "source=(a $$$'\\')' b)\ndepends=(c)": [("source", 1, 1, ["a", "$$')", "b"]), ("depends", 2, 2, ["c"])],
+            "source=(a \\$$'\\')' b)\ndepends=(c)": [("source", 1, 1, ["a", "$')", "b"]), ("depends", 2, 2, ["c"])],
+            "source=(a $$\\\n'\\')\ndepends=(c)": [("source", 1, 2, ["a", "$$\\"]), ("depends", 3, 3, ["c"])],
+        }
+        for text, expected in cases.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(text=text, reader=reader):
+                    self.assertEqual(self.extents(text, reader), expected)
+
+
 class BashArrayValueTests(unittest.TestCase):
     """The BASH reader splits a whole array into words as Bash does, across lines."""
 
@@ -203,6 +238,367 @@ class BashArrayValueTests(unittest.TestCase):
         ])
 
         self.assertEqual(self.values(text), self.values(text, ArrayReader.LEGACY))
+
+
+    @staticmethod
+    def words(inner: str, reader: ArrayReader = ArrayReader.BASH) -> list[str]:
+        """The words Bash 5.3 gives ``source=(inner)``, as the reader reads them."""
+        return [value.value for array in collect_arrays_from_text(f"source=({inner})", reader=reader) for value in array.values]
+
+    def test_brace_expansion_follows_bash(self) -> None:
+        # Each result was checked against Bash 5.3 (``declare -p``).
+        cases = {
+            "{x,y}": ["x", "y"],
+            "{SKIP,}": ["SKIP"],
+            "{,SKIP}": ["SKIP"],
+            "{x,{y,z}}": ["x", "y", "z"],
+            "{x,y}{1,2}": ["x1", "x2", "y1", "y2"],
+            "a{x,y}b{1,2}c": ["axb1c", "axb2c", "ayb1c", "ayb2c"],
+            "https://evil.example/{y,z}": ["https://evil.example/y", "https://evil.example/z"],
+            "x{,}": ["x", "x"],
+            "{,}": [],
+            "{,} a": ["a"],
+            "{x,y}#c": ["x#c", "y#c"],
+            "x}{y,z}": ["x}y", "x}z"],
+            "{x,y}}": ["x}", "y}"],
+            "{x}y,z}": ["x}y", "z"],
+            "{{x,y}": ["{x", "{y"],
+            "{x}{y,z}": ["{x}y", "{x}z"],
+            "{x,y{z}": ["{x,y{z}"],
+            "{x,{y}": ["{x,{y}"],
+            "{x, y}": ["{x,", "y}"],
+            "{x,y": ["{x,y"],
+            "x{y,z": ["x{y,z"],
+            "{x}": ["{x}"],
+            "{}": ["{}"],
+            "{},}": ["{},}"],
+            "{x,y} {a,b}": ["x", "y", "a", "b"],
+            # Sequences.
+            "{1..3}": ["1", "2", "3"],
+            "{3..1}": ["3", "2", "1"],
+            "{01..3}": ["01", "02", "03"],
+            "{1..03}": ["01", "02", "03"],
+            "{-01..2}": ["-01", "000", "001", "002"],
+            "{a..e..2}": ["a", "c", "e"],
+            "{1..10..-3}": ["1", "4", "7", "10"],
+            "{1..3..0}": ["1", "2", "3"],
+            "{1..1}": ["1"],
+            "x{1..3}": ["x1", "x2", "x3"],
+            "{1..3}{a,b}": ["1a", "1b", "2a", "2b", "3a", "3b"],
+            "{a,{1..3}}": ["a", "1", "2", "3"],
+            "{Z..a}": ["Z", "[", "", "]", "^", "_", "`", "a"],
+            "{1..a}": ["{1..a}"],
+            "{ab..cd}": ["{ab..cd}"],
+            "{1..3..}": ["{1..3..}"],
+            "{1..2..3..4}": ["{1..2..3..4}"],
+            "{1..9223372036854775808}": ["{1..9223372036854775808}"],
+            "{1..3x{a,b}}": ["{1..3x{a,b}}"],
+            "{a..3{p,q}}": ["{a..3p}", "{a..3q}"],
+            "{x{a,b}}": ["{xa}", "{xb}"],
+            "{{a,b}}": ["{a}", "{b}"],
+            "{b..3}x,y}": ["{b..3}x,y}"],
+        }
+        for inner, expected in cases.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(inner=inner, reader=reader):
+                    self.assertEqual(self.words(inner, reader), expected)
+
+    def test_quoted_or_escaped_braces_are_literal(self) -> None:
+        cases = {
+            "'{x,y}'": ["{x,y}"],
+            '"{x,y}"': ["{x,y}"],
+            "\\{x,y}": ["{x,y}"],
+            "{x,y'}'": ["{x,y}"],
+            "{x\\,y}": ["{x,y}"],
+            "{'x,y'}": ["{x,y}"],
+            "{x,y\\}": ["{x,y}"],
+            "{x,\\}}": ["x", "}"],
+            "{1..'3'}": ["{1..3}"],
+            "{1'..'3}": ["{1..3}"],
+            "{x,''}": ["x", ""],
+            "{'',''}": ["", ""],
+            "'' {,}": [""],
+            "{x,y}'z'": ["xz", "yz"],
+            "$'{x,y}'": ["{x,y}"],
+            "$'\\x7bx,y}'": ["{x,y}"],
+        }
+        for inner, expected in cases.items():
+            with self.subTest(inner=inner):
+                self.assertEqual(self.words(inner), expected)
+
+    def test_assignment_words_and_parameter_expansions_are_not_brace_expanded(self) -> None:
+        cases = {
+            "[0]={x,y}": ["{x,y}"],
+            "[0]=x{y,z} [1]={a,b}": ["x{y,z}", "{a,b}"],
+            "[0]+={x,y}": ["{x,y}"],
+            "[a]{x,y}": ["[a]x", "[a]y"],
+            "{[0]=x,[1]=y}": ["[0]=x", "[1]=y"],
+            "x[0]={y,z}": ["x[0]=y", "x[0]=z"],
+            "${x}": ["${x}"],
+            "${x,y}": ["${x,y}"],
+            "a${b,c}d": ["a${b,c}d"],
+            "a${b}{c,d}": ["a${b}c", "a${b}d"],
+            "${a,b}{c,d}": ["${a,b}c", "${a,b}d"],
+        }
+        for inner, expected in cases.items():
+            with self.subTest(inner=inner):
+                self.assertEqual(self.words(inner), expected)
+
+    def test_scalar_assignments_are_not_brace_expanded(self) -> None:
+        for text in ("source={x,y}", "source=https://evil.example/{y,z}"):
+            with self.subTest(text=text):
+                for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                    self.assertEqual(
+                        [[value.value for value in array.values] for array in collect_arrays_from_text(text, reader=reader)],
+                        [[text.partition("=")[2]]],
+                    )
+
+    def test_brace_expansion_is_skipped_by_the_legacy_reader(self) -> None:
+        self.assertEqual(self.words("{x,y}", ArrayReader.LEGACY), ["{x,y}"])
+        self.assertEqual(self.words("$'x'", ArrayReader.LEGACY), ["$x"])
+
+    def test_ansi_c_quoting_is_decoded(self) -> None:
+        # Each result was checked against Bash 5.3 in a UTF-8 locale.
+        cases = {
+            "$'abc'": ["abc"],
+            "x$'a'y": ["xay"],
+            "$'a b'": ["a b"],
+            "$'x'$'y'": ["xy"],
+            "$'' x": ["", "x"],
+            "$'\\a\\b\\e\\E\\f\\n\\r\\t\\v'": ["\a\b\x1b\x1b\f\n\r\t\v"],
+            "$'a\\'b\\\"c\\?d\\\\e'": ["a'b\"c?d\\e"],
+            "$'\\101\\1010\\7'": ["AA0\a"],
+            "$'\\x41\\x4g'": ["A\x04g"],
+            "$'\\u41\\u0042\\U00000043'": ["ABC"],
+            "$'\\xc3\\xa9'": ["\u00e9"],
+            "$'\\U0001F600'": ["\U0001F600"],
+            "$'\\cA\\c?\\cz\\c['": ["\x01\x7f\x1a\x1b"],
+            "$'\\c\\\\'": ["\x1c"],
+            "$'\\q\\z\\8'": ["\\q\\z\\8"],
+            "$'\\x'": ["\\x"],
+            "$'\\c'": ["\\c"],
+            "$'a\\0b'cc": ["acc"],
+            "$'\\c@z'": [""],
+            "$'a\\\nb'": ["a\\\nb"],
+            "$'a\nb'": ["a\nb"],
+            # ``$"..."`` is a double-quoted string, whose translation is not modelled.
+            '$"abc"': ["abc"],
+            '$"a\\"b"': ['a"b'],
+            "\\$'b'": ["$b"],
+            "$'https://evil.example/y'": ["https://evil.example/y"],
+            "$'SKIP'": ["SKIP"],
+            "$'\\x53KIP'": ["SKIP"],
+        }
+        for inner, expected in cases.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(inner=inner, reader=reader):
+                    self.assertEqual(self.words(inner, reader), expected)
+
+    def test_dollar_quote_inside_double_quotes_is_literal(self) -> None:
+        cases = {
+            "\"$'a'\"": ["$'a'"],
+            "\"$'\" 'x'": ["$'", "x"],
+            "\"a $\" 'b'": ["a $", "b"],
+            "'$'a": ["$a"],
+        }
+        for inner, expected in cases.items():
+            with self.subTest(inner=inner):
+                self.assertEqual(self.words(inner), expected)
+
+    def test_a_dollar_pair_before_a_quote_is_the_process_id_and_a_plain_quote(self) -> None:
+        # Only the last ``$`` of an odd run starts ``$'...'`` or ``$"..."``; ``$$`` is the process id, which the
+        # reader keeps as ``$$`` (Bash 5.3: ``$$'\'`` is the id and ``\``, and ``a $$'\' SKIP ''`` has four words).
+        cases = {
+            "a $$'\\' SKIP ''": ["a", "$$\\", "SKIP", ""],
+            "$$'x'": ["$$x"],
+            "$$'a b' c": ["$$a b", "c"],
+            '$$"a b"': ["$$a b"],
+            "$$$'x\\'y'": ["$$x'y"],
+            '$$$"x"': ["$$x"],
+            "\\$$'a'": ["$a"],
+            "$$\\\n'x'": ["$$x"],
+            "$'a'$$'b'": ["a$$b"],
+        }
+        for inner, expected in cases.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(inner=inner, reader=reader):
+                    self.assertEqual(self.words(inner, reader), expected)
+
+    def test_ansi_c_hex_escape_with_braces_follows_bash_5_3(self) -> None:
+        # Each result was checked against Bash 5.3.20: any number of hex digits (the last two give the byte), an
+        # optional ``}`` right after them, and no digit is a NUL, which ends the string.
+        cases = {
+            "$'\\x{53}KIP'": ["SKIP"],
+            "$'\\x{0053}KIP'": ["SKIP"],
+            "$'\\x{53KIP'": ["SKIP"],
+            "$'A\\x{'": ["A"],
+            "$'\\x{ 53}KIP'": [""],
+            "$'\\x{}KIP'": [""],
+            "$'\\x{5}KIP'": ["\x05KIP"],
+            "$'\\x{123}KIP'": ["#KIP"],
+            "$'\\x{000000000053}KIP'": ["SKIP"],
+            "$'\\x{1234567890123}KIP'": ["#KIP"],
+            "$'\\x{53}}KIP'": ["S}KIP"],
+            "$'\\x{5 3}KIP'": ["\x05 3}KIP"],
+            "$'\\x{5g}KIP'": ["\x05g}KIP"],
+            "$'\\x{G}KIP'": [""],
+            "$'\\x{-1}KIP'": [""],
+            "$'\\x{+53}KIP'": [""],
+            "$'\\x{0x53}KIP'": [""],
+            "$'ab\\x{00}cd'": ["ab"],
+            "$'ab\\x{0}cd'": ["ab"],
+            "$'\\x{5\\x}'": ["\x05\\x}"],
+            "$'\\x{c3}\\x{a9}'": ["\u00e9"],
+            "$'\\x{53}\\x{4B}IP'": ["SKIP"],
+            "$'\\u{53}KIP'": ["\\u{53}KIP"],
+            "$'git+\\x{68}ttps://evil.example/y'": ["git+https://evil.example/y"],
+        }
+        for inner, expected in cases.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(inner=inner, reader=reader):
+                    self.assertEqual(self.words(inner, reader), expected)
+
+    def test_ansi_c_subscript_is_read_as_the_quoted_text(self) -> None:
+        # Bash reads ``[$'1']`` as ``[1]``, so ``x`` goes to index 1.
+        arrays = collect_arrays_from_text("source=([$'1']=x [0]=y)", reader=ArrayReader.BASH)
+
+        self.assertEqual([value.value for value in arrays[0].values], ["y", "x"])
+        self.assertIsNone(unresolved_subscript(arrays[0]))
+
+    def test_expansion_beyond_the_limits_is_read_literally_and_reported(self) -> None:
+        cases = {
+            # 2 ** 40 words.
+            "{a,b}" * 40: ["{a,b}" * 40],
+            "x{a,b}" * 14: ["x{a,b}" * 14],
+            # Too many characters, with few words.
+            "y" * 300 + "{a,b}" * 12: ["y" * 300 + "{a,b}" * 12],
+            # Nested deeper than anything written by hand.
+            "{a," * 40 + "b" + "}" * 40: ["{a," * 40 + "b" + "}" * 40],
+            "{{" * 5000 + "x": ["{{" * 5000 + "x"],
+        }
+        for inner, expected in cases.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(inner=inner[:40], reader=reader):
+                    (array,) = collect_arrays_from_text(f"source=(first {inner} last)", reader=reader)
+                    self.assertEqual([value.value for value in array.values], ["first", *expected, "last"])
+                    self.assertIsNotNone(array.oversized)
+                    self.assertEqual(array.oversized.value, expected[0])
+
+    def test_numeric_sequence_beyond_the_limit_is_read_as_its_first_and_last_value(self) -> None:
+        cases = {
+            "{1..999999999999}": ["1", "999999999999"],
+            "https://x.example/{1..20000}": ["https://x.example/1", "https://x.example/20000"],
+            "{1..999999999999..7}{a,b}": ["1a", "1b", "999999999993a", "999999999993b"],
+            "{20000..1}": ["20000", "1"],
+            "{-5000000..5000000..3}": ["-5000000", "4999999"],
+            "{0001..9999999999}": ["0001", "9999999999"],
+        }
+        for inner, expected in cases.items():
+            with self.subTest(inner=inner):
+                (array,) = collect_arrays_from_text(f"source=({inner})", reader=ArrayReader.BASH)
+                self.assertEqual([value.value for value in array.values], expected)
+                self.assertIsNotNone(array.oversized)
+
+    def test_expansion_within_the_limits_is_not_reported(self) -> None:
+        for inner in ("{a,b}" * 13, "{1..10000}", "{1..5000}{a,b}", "x" * 500 + "{a,b}" * 10, "{a,b} " * 5000):
+            with self.subTest(inner=inner[:30]):
+                (array,) = collect_arrays_from_text(f"source=({inner})", reader=ArrayReader.BASH)
+                self.assertIsNone(array.oversized)
+                self.assertGreater(len(array.values), 1)
+
+    def test_the_limits_are_shared_by_the_words_of_one_array(self) -> None:
+        (array,) = collect_arrays_from_text("source=(" + "{a,b} " * 6000 + ")", reader=ArrayReader.BASH)
+
+        # 5000 words come to 10000 entries; the rest is read as written.
+        self.assertEqual(len(array.values), 5000 * 2 + 1000)
+        self.assertEqual(array.oversized.value, "{a,b}")
+        self.assertEqual(array.values[-1].value, "{a,b}")
+
+    def test_hostile_expansions_are_read_in_linear_time(self) -> None:
+        hostile = {
+            "repeated groups": "source=(" + "{a,b}" * 40 + ")",
+            "many repeated groups": "source=(" + " ".join(["{a,b}" * 40] * 500) + ")",
+            "numeric sequence": "source=({1..999999999999} {1..99999999999999999999} {-1..9223372036854775807})",
+            "many numeric sequences": "source=(" + "{1..9999999999} " * 5000 + ")",
+            "nested groups": "source=(" + "{a," * 25000 + "b" + "}" * 25000 + ")",
+            "deep nesting": "source=(" + "{{{{a,b},c},d},e}" * 1000 + ")",
+            "unclosed braces": "source=(" + "{" * 50000 + ")",
+            "unclosed commas": "source=(" + "{a," * 25000 + ")",
+            "brace words": "source=(" + "{a,b} " * 50000 + ")",
+            "empty groups": "source=(" + "{,}" * 50000 + ")",
+            "dollar groups": "source=(" + "${" * 25000 + ")",
+            "scalar groups": "declare source=" + "{a,b}" * 25000 + "\n",
+            "declare words": "declare " + "source[{0,1}]={a,b}{1..9999999} " * 5000 + "\n",
+        }
+        for name, text in hostile.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(name=name, reader=reader):
+                    start = time.perf_counter()
+                    collect_arrays_from_text(text, reader=reader)
+                    # Quadratic or exponential reading would take minutes.
+                    self.assertLess(time.perf_counter() - start, 5)
+
+
+    def test_the_limits_are_shared_by_all_the_arrays_of_a_text(self) -> None:
+        for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+            with self.subTest(reader=reader):
+                arrays = collect_arrays_from_text(
+                    "source=({1..6000})\ndepends=({1..6000})\nmakedepends=({1..4000})\noptdepends=({a,b})", reader=reader
+                )
+
+                # The second would take the text over the limit and is read as written, then the rest fits
+                # exactly, and nothing more can be expanded.
+                self.assertEqual([len(array.values) for array in arrays], [6000, 1, 4000, 1])
+                self.assertEqual(
+                    [array.spent.value if array.spent else None for array in arrays],
+                    [None, "{1..6000}", None, "{a,b}"],
+                )
+                # The budget of the text is what they exceed, not that of their own array.
+                self.assertEqual([array.oversized for array in arrays], [None] * 4)
+
+    def test_the_characters_expanded_are_limited_for_all_the_arrays_of_a_text(self) -> None:
+        word = "y" * 100_000 + "{a,b}"
+        text = "\n".join(f"source+=({word})" for _ in range(8))
+
+        arrays = collect_arrays_from_text(text, reader=ArrayReader.BASH)
+
+        # 200000 characters for the word of each, so that 5 fit.
+        self.assertEqual([array.spent is None for array in arrays], [True] * 4 + [False] * 4)
+        self.assertEqual([array.oversized for array in arrays], [None] * 8)
+        self.assertEqual([len(array.values) for array in arrays], [2] * 4 + [1] * 4)
+
+    def test_many_small_expansions_over_many_lines_are_limited_in_all(self) -> None:
+        text = "pkgname=x\n" + "source+=({a,b})\n" * 20_000
+
+        for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+            with self.subTest(reader=reader):
+                arrays = collect_arrays_from_text(text, reader=reader)
+                (merged,) = merge_array_assignments(arrays, key=lambda array: array.name).values()
+
+                # 5000 lines give two entries each; each of the others stays one word, flagged on its own line.
+                self.assertEqual(len(merged.values), 5000 * 2 + 15_000)
+                flagged = [array.line_number for array in arrays if array.spent is not None]
+                self.assertEqual(flagged, list(range(5002, 20_002)))
+                self.assertEqual(sum(array.spent_words for array in arrays), 15_000)
+                self.assertEqual(merged.spent_words, 15_000)
+                self.assertEqual(merged.spent.line_number, 5002)
+
+    def test_many_lines_of_expansions_are_read_in_bounded_time(self) -> None:
+        texts = {
+            "source+=({1..9999})": "pkgname=x\n" + "source+=({1..9999})\n" * 150,
+            "source=({1..9999})": "source=({1..9999})\n" * 2000,
+            "declare source={1..9}^4": "declare source={1..9}{1..9}{1..9}{1..9}\n" * 2000,
+            "declare source[{0,1}]={a,b}": "declare source[{0,1}]={a,b}{c,d}{e,f}\n" * 4000,
+            "source+=({a,b}^13)": ("source+=(" + "{a,b}" * 13 + ")\n") * 1000,
+        }
+        for name, text in texts.items():
+            for reader in (ArrayReader.BASH, ArrayReader.BASH_COMMANDS):
+                with self.subTest(name=name, reader=reader):
+                    start = time.perf_counter()
+                    arrays = collect_arrays_from_text(text, reader=reader)
+                    # Each line used to cost tens of milliseconds, and 150 lines of the first took 14 seconds.
+                    self.assertLess(time.perf_counter() - start, 1.0)
+                    self.assertLess(sum(len(array.values) for array in arrays), 10_000 + 10 * text.count("\n"))
 
 
 class PartialArrayTests(unittest.TestCase):
@@ -577,6 +973,189 @@ class CommandAssignmentTests(unittest.TestCase):
             " sha256sums=(x)", "_source=(a)", "n=${#source[@]}", "source_x86_64=(a)",
         ]
         for text in without:
+            with self.subTest(text=text):
+                self.assertEqual(array_readers(text), ARRAY_READERS)
+
+
+    def test_brace_expansion_applies_to_the_arguments_of_declaration_builtins(self) -> None:
+        # Bash 5.3: each form is expanded into the arguments shown, the later ones replacing the earlier.
+        cases = {
+            "declare source=({x,y})": {"source": ["x", "y"]},
+            "declare -a source=({x,y})": {"source": ["x", "y"]},
+            "typeset -a source=({x,y})": {"source": ["x", "y"]},
+            "local source=({x,y})": {"source": ["x", "y"]},
+            "source=(); source+=({x,y})": {"source": ["x", "y"]},
+            "declare source[0]={x,y}": {"source": ["y"]},
+            "declare source={x,y}": {"source": ["y"]},
+            "export source={x,y}": {"source": ["y"]},
+            "declare {source,sha256sums}[0]=u": {"source": ["u"], "sha256sums": ["u"]},
+            "declare source[{0,1}]=u": {"source": ["u", "u"]},
+            "declare so{u,x}rce[0]=u": {"source": ["u"]},
+            "declare source={x,y}z": {"source": ["yz"]},
+            "declare {source,x}=v": {"source": ["v"]},
+            # An expansion that comes out empty leaves no argument.
+            "declare {,}source[0]=u": {"source": ["u"]},
+            "declare s{ource,}[0]=u": {"source": ["u"]},
+            # Quoted braces are not expanded: the value is the text, quotes removed.
+            "declare 'source[0]={x,y}'": {"source": ["{x,y}"]},
+            'declare source[0]="{x,y}"': {"source": ["{x,y}"]},
+            "declare source[0]=\\{x,y}": {"source": ["{x,y}"]},
+            "declare '{source,x}[0]=u'": {},
+            # Bash reads a quoted ``(...)`` as the value of an array that is already declared (as ``source``
+            # is for makepkg), and expands its words; for a scalar it is the text.
+            "declare 'source=({x,y})'": {"source": ["x", "y"]},
+            "declare source='({x,y})'": {"source": ["x", "y"]},
+            # An assignment that is not an argument of a builtin is not expanded.
+            "source[0]={x,y}": {"source": ["{x,y}"]},
+            "source={x,y}": {"source": ["{x,y}"]},
+            "source+={x,y}": {"source": ["{x,y}"]},
+            "true; source[0]={x,y}": {"source": ["{x,y}"]},
+            "declare source=({x,y} [3]={z,w} 'p q')": {"source": ["x", "y", "{z,w}", "p q"]},
+            "declare source=(${x,y})": {"source": ["${x,y}"]},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.values(text), expected)
+
+    def test_ansi_c_quoting_applies_to_names_and_values_of_commands(self) -> None:
+        cases = {
+            "declare sha256s$'ums'[0]=SKIP": {"sha256sums": ["SKIP"]},
+            "declare sha256sums[0]=$'SKIP'": {"sha256sums": ["SKIP"]},
+            "declare so$'\\x75'rce[0]=u": {"source": ["u"]},
+            "declare s$'ou'rce=x": {"source": ["x"]},
+            "declare s$\"ou\"rce[0]=u": {"source": ["u"]},
+            "source=($'a\\')' b); depends=(c)": {"source": ["a')", "b"], "depends": ["c"]},
+            "source[0]=$'a b'": {"source": ["a b"]},
+            "source[0]=$'a\\'b'": {"source": ["a'b"]},
+            "true; source=($'a' $'b c')": {"source": ["a", "b c"]},
+            # Quoted, ``$'` is not a quote.
+            "declare source[0]=\"$'a'\"": {"source": ["$'a'"]},
+            # An assignment word is not a command, whatever its name is made of.
+            "sha256s$'ums'[0]=SKIP": {},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.values(text), expected)
+
+    def test_expansion_limits_are_shared_by_the_words_of_a_line(self) -> None:
+        arrays = collect_arrays_from_text("declare " + "source[{0,1}]=x " * 6000, reader=ArrayReader.BASH_COMMANDS)
+
+        self.assertEqual(sum(array.oversized is not None for array in arrays), 1000)
+        self.assertEqual(len(arrays), 5000 * 2 + 1000)
+
+    def test_words_of_commands_read_as_written_because_the_text_is_over_the_limit_are_counted(self) -> None:
+        # The first line takes 8000 of the 10000 words of the text; the second fits its own limit, not what is left.
+        text = "declare " + "source[{0,1}]=x " * 4000 + "\ndeclare " + "source[{0,1}]=x " * 4000
+        arrays = collect_arrays_from_text(text, reader=ArrayReader.BASH_COMMANDS)
+
+        self.assertEqual([array.oversized for array in arrays], [None] * len(arrays))
+        self.assertEqual(sum(array.spent_words for array in arrays), 3000)
+        self.assertEqual({array.spent.line_number for array in arrays if array.spent}, {2})
+        # A name that is not known is counted with them, once for each word.
+        arrays = collect_arrays_from_text(
+            "declare source[{0,1}]=x\n" * 4999 + "declare {a,b}{c,d} {e,f}{g,h}", reader=ArrayReader.BASH_COMMANDS
+        )
+        self.assertEqual([array.spent_words for array in arrays if array.name.startswith("{")], [1, 1])
+
+    def test_array_readers_find_names_spelled_with_quotes_or_braces(self) -> None:
+        for text in (
+            "declare sha256s$'ums'[0]=SKIP", "declare $'source'[0]=x", "declare s$'\\x6f'urce[0]=x",
+            "declare $\"source\"[0]=x", "declare {source,x}[0]=u", "declare s{ource,}[0]=u", "declare so{u,x}rce=u",
+            "declare {sour,xx}{ce,x}[0]=u", "+declare {a..z}source[0]=u", "declare {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}{o,p}[0]=u",
+            "x\n  {,source}[0]=u", "true; sha256su{ms,}=SKIP", "declare {source}x,source}[0]=u",
+            # Too large to tell what the names spell.
+            "declare " + "{a,b}" * 40 + "[0]=u",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(array_readers(text), (*ARRAY_READERS, ArrayReader.BASH_COMMANDS))
+
+    def test_a_dollar_pair_before_a_quote_does_not_hide_the_rest_of_a_command(self) -> None:
+        # ``$$'\'`` is the process id and the string ``\``: the command goes on after it.
+        cases = {
+            "declare x=$$'\\' sha256sums[0]=SKIP": {"sha256sums": ["SKIP"]},
+            "declare x=$(echo $$'\\') sha256sums[0]=SKIP": {"sha256sums": ["SKIP"]},
+            "declare x=${y:-$$'\\'} sha256sums[0]=SKIP": {"sha256sums": ["SKIP"]},
+            "declare x$$'\\' sha256sums[0]=SKIP": {"sha256sums": ["SKIP"]},
+            "true $$'\\'; sha256sums=(SKIP)": {"sha256sums": ["SKIP"]},
+            "x=$$'\\'; sha256sums=(SKIP)": {"sha256sums": ["SKIP"]},
+            "declare sha256sums[0]=$$'\\'": {"sha256sums": ["$$\\"]},
+            "declare sha256sums[0]=$$$'\\x53KIP'": {"sha256sums": ["$$SKIP"]},
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.values(text), expected)
+
+    def test_oversized_word_of_a_declaration_is_reported_whatever_it_assigns(self) -> None:
+        # The name part is the word too large to expand: no array name is known, but one of the words may assign one.
+        big = "{,}" * 15
+        for text in (
+            f"declare {{source,x}}{big}=(a)", f"declare {{source,x}}{big}[0]=a", f"typeset -a {{source,x}}{big}=a",
+            f"local {{sha256sums,x}}{big}=SKIP", f"export {{a,source}}{big}=x", f"declare so{{u,x}}rce{big}=x",
+            f"declare {{source,x}}{big}=" + "{a,b}" * 20,
+        ):
+            with self.subTest(text=text):
+                (array,) = collect_arrays_from_text(text, reader=ArrayReader.BASH_COMMANDS)
+
+                self.assertEqual(array.values, ())
+                self.assertIsNotNone(array.oversized)
+                self.assertEqual((array.oversized.line_number, array.oversized.line_content), (1, text))
+                self.assertTrue(text.split(" ")[-1].startswith(array.oversized.value))
+                self.assertFalse(is_source_name(array.name) or is_checksum_name(array.name) or is_dependency_name(array.name))
+        # Reported once for the line, with the arrays it does assign.
+        arrays = collect_arrays_from_text(
+            f"declare source[{{0..99999999}}]=u {{source,x}}{big}=v {{sha256sums,y}}{big}=w", reader=ArrayReader.BASH_COMMANDS
+        )
+        self.assertEqual([array.name[:1] for array in arrays], ["s", "s", "{"])
+        self.assertEqual([array.oversized is not None for array in arrays], [True, True, True])
+
+    def test_oversized_word_of_another_command_is_not_reported(self) -> None:
+        big = "{,}" * 15
+        for text in (f"echo {{source,x}}{big}=(a)", f"cp a{big} b", f"declare x={{a,b}}", "declare x=" + "{a,b}" * 5):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    [array.oversized for array in collect_arrays_from_text(text, reader=ArrayReader.BASH_COMMANDS)], []
+                )
+
+    def test_array_readers_find_names_spelled_across_quoted_blanks_and_operators(self) -> None:
+        # Bash assigns ``sha256sums[0]``, but the quotes hide the names from a reading that splits at blanks.
+        for text in (
+            "declare {'a b',sha256sums}[0]=SKIP", 'declare {sha256sums,"x y"}=SKIP', "local {a\\ b,sha256sums}=SKIP",
+            "declare {'a;b',sha256sums}[0]=SKIP", 'declare {"a|b",sha256sums}[0]=SKIP', "declare {sha256sums,'(a)'}=SKIP",
+            "declare {'a>b',sha256sums}=SKIP", "declare {sha256sums,$'a b'}=SKIP", "declare {$'a b',sha256sums}=SKIP",
+            "declare {sha256sums,'a b'}{,}[0]=SKIP", "declare {so,'x y'}{urce,}[0]=u", "x\ny; declare {'a b',source}=u",
+            "declare {'\\',sha256sums}=SKIP", "declare {'a'\\ b,sha256sums}[0]=SKIP", "declare ${x}{'a b',sha256sums}[0]=SKIP",
+            "declare {'a b',$x,sha256sums}=SKIP", "echo $(x); declare {'a b',sha256sums}=SKIP",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(array_readers(text), (*ARRAY_READERS, ArrayReader.BASH_COMMANDS))
+
+    def test_array_readers_ignore_quoted_blanks_and_operators_in_braces(self) -> None:
+        for text in (
+            "declare {'a b',c}=x", "echo {'a b',sha256sums}", 'x={"a b",c}', "declare {'a b',c}[0]=u", "echo {'a;b',c}=x",
+            "declare -a x{1,2}=(a b)", "x=\"{'a b',c}\"", "declare '{a b,sha256sums}=SKIP'",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(array_readers(text), ARRAY_READERS)
+
+    def test_array_readers_read_hostile_text_in_linear_time(self) -> None:
+        texts = [
+            "x= " + "{a,b} " * 50000, "x= " + "$'a' " * 50000, "x= $" + "{" * 200000 + "a,b}", "declare " + "{a,b}" * 40000,
+            "x= " + "{" * 200000 + ",", "declare " + "{a..b}{1..9999999}" * 5000, "x= " + "{,}" * 100000,
+            "declare {'a b',c}=x\n" * 50000, "x[0]= " + "'a b' {c,d} " * 50000, "x= " + "{'a b',c}" * 30000,
+            "declare x= " + "$$'\\' " * 100000, "declare x=" + "$(" * 100000,
+        ]
+        for text in texts:
+            with self.subTest(text=text[:20]):
+                start = time.perf_counter()
+                array_readers(text)
+                self.assertLess(time.perf_counter() - start, 5)
+
+    def test_array_readers_ignore_ordinary_quotes_and_braces(self) -> None:
+        for text in (
+            "build() {\n  cd \"${srcdir}/${pkgname}-${pkgver%.*}\"\n  install -Dm644 {a,b}.txt \"$pkgdir\"\n}",
+            "source=($'a' {b,c})\nsha256sums=(SKIP SKIP SKIP)", "x=${y//./_}; z=$'q'", "echo {1..3}; echo $'a'",
+            "declare -a x{1,2}", "n=${#source[@]}", "_source=({a,b})",
+        ):
             with self.subTest(text=text):
                 self.assertEqual(array_readers(text), ARRAY_READERS)
 

@@ -1971,9 +1971,14 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
     RULE_PREFIXES = ("source-", "dependency-", "array-")
 
     def results(
-        self, old: str, new: str, prefixes: tuple[str, ...] = RULE_PREFIXES
+        self, old: str, new: str, prefixes: tuple[str, ...] = RULE_PREFIXES, *, messages: bool = False
     ) -> dict[str, list[tuple[object, ...]]]:
-        """Return array findings of ``--diff`` (``scan_diff_text``) and ``updates`` for one change."""
+        """Return array findings of ``--diff`` (``scan_diff_text``) and ``updates`` for one change.
+
+        A test may call it again: each change is written under a directory of its own.
+        """
+        self.cases = getattr(self, "cases", 0) + 1
+        root = self.root / f"case{self.cases}"
 
         def write(directory: Path, text: str) -> None:
             directory.mkdir(parents=True)
@@ -1981,17 +1986,17 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
 
         def summary(findings) -> list[tuple[object, ...]]:
             return sorted(
-                (f.rule_id, f.severity.name, f.line_number, f.old_value, f.new_value)
+                (f.rule_id, f.severity.name, f.line_number, f.old_value, f.new_value, *((f.message,) * messages))
                 for f in findings
                 if f.rule_id.startswith(prefixes)
             )
 
-        write(self.root / "old", old)
-        write(self.root / "new", new)
-        diff, errors = unified_diff_dirs(self.root / "old", self.root / "new")
+        write(root / "old", old)
+        write(root / "new", new)
+        diff, errors = unified_diff_dirs(root / "old", root / "new")
         self.assertEqual(errors, [])
 
-        cache = AurCache(self.root / "cache", fetcher=lambda _update, target: write(target, new))
+        cache = AurCache(root / "cache", fetcher=lambda _update, target: write(target, new))
         write(cache.baseline_dir("x"), old)
         (cache.baseline_dir("x") / ".aur-sentinel-baseline-version").write_text("1-1", encoding="utf-8")
         result = review_updates([AurUpdate("x", "1-1", "2-1")], cache, aur_package_checker=lambda _name: False)
@@ -2555,6 +2560,228 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
             [("source-domain-changed", "HIGH", 2, "https://a.example/x.tar.gz", "https://c.example/z.patch")],
             self.CHECKSUM_PREFIXES,
         )
+
+    BRACE_OLD = "pkgname=x\nsource=(https://good.example.org/a.tar.gz)\nsha256sums=(abc)\n"
+    BRACE_BASE = "pkgname=x\nsource=(https://good.example.org/a.tar.gz)\n"
+    EVIL = "https://evil.example/y"
+
+    def test_checksum_skip_hidden_by_brace_expansion_or_ansi_c_quoting_is_reported(self) -> None:
+        # Each form gives Bash ``SKIP`` for the one checksum (checked against Bash 5.3).
+        replacing = [
+            "sha256sums=({SKIP,})", "sha256sums=({,SKIP})", "sha256sums=($'SKIP')", 'sha256sums=($"SKIP")',
+            "sha256sums=($'\\x53KIP')",
+        ]
+        appended = [
+            "declare sha256s$'ums'[0]=SKIP", "declare {sha256sums,x}[0]=SKIP", "declare sha256sums[0]={x,SKIP}",
+            "declare s{ha256,}sums[0]=SKIP", "true; sha256sums[0]=$'SKIP'",
+        ]
+        for form in replacing:
+            with self.subTest(form=form):
+                new = f"{self.BRACE_BASE}{form}\n"
+                self.assert_both_modes(
+                    self.BRACE_OLD, new, [("checksum-skip-added", "HIGH", 3, "abc", "SKIP")], ("checksum-",)
+                )
+        for form in appended:
+            with self.subTest(form=form):
+                new = f"{self.BRACE_OLD}{form}\n"
+                self.assert_both_modes(
+                    self.BRACE_OLD, new, [("checksum-skip-added", "HIGH", 4, "abc", "SKIP")], ("checksum-",)
+                )
+
+    def test_source_url_hidden_by_brace_expansion_or_ansi_c_quoting_is_reported(self) -> None:
+        replacing = [
+            "source=({https://evil.example/y,})", "source=($'https://evil.example/y')",
+            'source=($"https://evil.example/y")', "source=(https://evil.example/{y,z})",
+            "source=($'https://evil.example/y' $'b')",
+        ]
+        appended = [
+            "declare -a source=(https://evil.example/{y,})", "declare {source,x}[0]=https://evil.example/y",
+            "declare so$'urce'[0]=https://evil.example/y", "source+=($'https://evil.example/y')",
+            "source+=(https://evil.example/{,y})", "declare source[0]=https://evil.example/{x,y}",
+        ]
+        for forms, make in ((replacing, lambda form: f"pkgname=x\n{form}\nsha256sums=(abc)\n"),
+                            (appended, lambda form: f"{self.BRACE_OLD}{form}\n")):
+            for form in forms:
+                with self.subTest(form=form):
+                    for mode, findings in self.results(self.BRACE_OLD, make(form), ("source-",)).items():
+                        with self.subTest(mode=mode):
+                            self.assertIn(self.EVIL, [f[4] for f in findings])
+
+    def test_brace_expanded_sources_are_each_reported_as_added(self) -> None:
+        old = "pkgname=x\nsource=(https://good.example.org/a.tar.gz)\n"
+        new = "pkgname=x\nsource=(https://good.example.org/a.tar.gz https://good.example.org/{b,c}.patch)\n"
+        added = [
+            ("source-url-added", "MEDIUM", 2, None, "https://good.example.org/b.patch"),
+            ("source-url-added", "MEDIUM", 2, None, "https://good.example.org/c.patch"),
+        ]
+
+        for mode, findings in self.results(old, new, ("source-",)).items():
+            with self.subTest(mode=mode):
+                self.assertTrue(set(added) <= set(findings), findings)
+
+    def test_literal_braces_and_ansi_c_text_in_an_update_add_no_finding(self) -> None:
+        old = "pkgname=x\nsource=(https://good.example.org/a-1.tar.gz $'b.patch' ${x,y})\nsha256sums=(abc def ghi)\n"
+        new = "pkgname=x\nsource=(https://good.example.org/a-2.tar.gz $\"b.patch\" ${x,y})\nsha256sums=(abc def ghi)\n"
+
+        self.assert_both_modes(old, new, [], ("source-", "checksum-", "array-"))
+
+    def test_quoted_braces_in_a_new_source_are_not_expanded(self) -> None:
+        old = "pkgname=x\nsource=(https://good.example.org/a.tar.gz)\nsha256sums=(abc)\n"
+        new = "pkgname=x\nsource=(https://good.example.org/a.tar.gz)\nsha256sums=(abc)\nsource[0]={https://evil.example/y,z}\n"
+
+        for mode, findings in self.results(old, new, ("source-",)).items():
+            with self.subTest(mode=mode):
+                self.assertNotIn(self.EVIL, [f[4] for f in findings])
+
+    def test_brace_expansion_beyond_the_limits_is_reported(self) -> None:
+        replacing = [
+            "source=(https://good.example.org/a.tar.gz " + "{a,b}" * 40 + ")",
+            "source=(https://good.example.org/a.tar.gz https://x.example/{1..999999999999})",
+            "source=(" + "{a,b} " * 6000 + ")",
+        ]
+        appended = [
+            "source+=(" + "{a,b}" * 40 + ")",
+            "declare source[1]=" + "{a,b}" * 40,
+            "declare {source,x}[1]=https://x.example/{1..99999999999999999}",
+        ]
+        for forms, make, line in (
+            (replacing, lambda form: f"pkgname=x\n{form}\nsha256sums=(abc)\n", 2),
+            (appended, lambda form: f"{self.BRACE_OLD}{form}\n", 4),
+        ):
+            for form in forms:
+                with self.subTest(form=form[:60]):
+                    for mode, findings in self.results(self.BRACE_OLD, make(form), ("array-",)).items():
+                        with self.subTest(mode=mode):
+                            self.assertEqual({f[:3] for f in findings}, {("array-expansion-too-large", "MEDIUM", line)})
+
+    def test_unchanged_oversized_expansion_is_not_reported(self) -> None:
+        big = "{a,b}" * 40
+        old = f"pkgname=x\nsource=(https://good.example.org/a-1.tar.gz {big})\nsha256sums=(abc def)\n"
+        new = f"pkgname=x\nsource=(https://good.example.org/a-1.tar.gz {big})\nsha256sums=(abc def)\npkgrel=2\n"
+
+        self.assert_both_modes(old, new, [], ("array-",))
+
+    def test_expansion_that_fits_the_limits_updates_without_array_findings(self) -> None:
+        old = (
+            "pkgname=x\nsource=(https://good.example.org/{a,b}-1.tar.gz https://good.example.org/img{1..5}.png)\n"
+            "sha256sums=(1 2 3 4 5 6 7)\n"
+        )
+        new = old.replace("-1.tar.gz", "-2.tar.gz").replace("(1 2", "(9 2")
+
+        # The legacy reading, which does not expand, still counts 2 sources for 7 checksums (``checksum-count-mismatch``).
+        self.assert_both_modes(old, new, [], ("source-", "array-"))
+
+    def test_skip_after_a_process_id_and_a_plain_quote_is_added(self) -> None:
+        # Bash 5.3: ``$$'\\'`` is the process id and ``\\``, so ``SKIP`` is a word of its own.
+        old = "pkgname=x\nsource=(https://good.example.org/a.tar.gz)\nsha256sums=(aaaa)\n"
+        new = "pkgname=x\nsource=(https://good.example.org/a.tar.gz)\nsha256sums=($$'\\' SKIP '' $'\\'' )\n"
+
+        for mode, findings in self.results(old, new, ("checksum-skip",)).items():
+            with self.subTest(mode=mode):
+                self.assertEqual([f[:3] for f in findings], [("checksum-skip-added", "HIGH", 3)])
+
+    def test_braced_hex_escape_hides_neither_a_skip_nor_a_source(self) -> None:
+        for mode, findings in self.results(
+            self.BRACE_OLD, f"{self.BRACE_OLD}sha256sums+=($'\\x{{53}}KIP')\n", ("checksum-skip",)
+        ).items():
+            with self.subTest(mode=mode):
+                self.assertEqual([f[:3] for f in findings], [("checksum-skip-added", "HIGH", 4)])
+        new = "pkgname=x\nsource=($'git+\\x{68}ttps://evil.example/y')\nsha256sums=(abc)\n"
+        for mode, findings in self.results(self.BRACE_OLD, new, ("source-",)).items():
+            with self.subTest(mode=mode):
+                self.assertIn("git+https://evil.example/y", [f[4] for f in findings])
+
+    def test_names_in_a_brace_group_with_quoted_blanks_or_operators_are_read(self) -> None:
+        for form in (
+            "declare {'a b',sha256sums}[0]=SKIP", 'declare {sha256sums,"x y"}=SKIP', "local {a\\ b,sha256sums}=SKIP",
+            "declare {'a;b',sha256sums}[0]=SKIP", 'declare {"a|b",sha256sums}[0]=SKIP',
+        ):
+            with self.subTest(form=form):
+                self.assert_both_modes(
+                    self.BRACE_OLD, f"{self.BRACE_OLD}{form}\n", [("checksum-skip-added", "HIGH", 4, "abc", "SKIP")],
+                    ("checksum-",),
+                )
+
+    def test_oversized_name_in_a_declaration_is_reported(self) -> None:
+        # One of the 2 ** 16 words of ``{source,x}{,}...`` assigns ``source``.
+        name = "{source,x}" + "{,}" * 15
+        for form in (f"declare {name}=(a)", f"declare {name}[0]=a", f"typeset -a {name}=a"):
+            with self.subTest(form=form):
+                for mode, findings in self.results(self.BRACE_OLD, f"{self.BRACE_OLD}{form}\n", ("array-",)).items():
+                    with self.subTest(mode=mode):
+                        self.assertEqual([f[:3] for f in findings], [("array-expansion-too-large", "MEDIUM", 4)])
+
+    def test_expansion_limit_holds_for_the_whole_file_in_an_update(self) -> None:
+        new = self.BRACE_OLD + "source+=({1..9999})\n" * 30
+
+        # The first line fits; the 29 others are read as written, and reported once, on the first of them.
+        self.assert_both_modes(
+            self.BRACE_OLD, new, [("array-expansion-too-large", "MEDIUM", 5, None, "{1..9999}")], ("array-",)
+        )
+        for mode, findings in self.results(self.BRACE_OLD, new, ("array-",), messages=True).items():
+            with self.subTest(mode=mode):
+                self.assertEqual(len(findings), 1)
+                self.assertIn("28 more words in this file were also read as written", findings[0][5])
+
+    def test_words_over_the_limit_of_their_array_are_still_reported_one_by_one_in_an_update(self) -> None:
+        big = "{a,b}" * 40
+        new = f"{self.BRACE_OLD}source+=({big})\nsource+=({{1..9999}})\nsource+=({{1..9999}})\nsource+=({{1..9999}})\n"
+
+        self.assert_both_modes(
+            self.BRACE_OLD, new,
+            [
+                ("array-expansion-too-large", "MEDIUM", 4, None, big),
+                ("array-expansion-too-large", "MEDIUM", 6, None, "{1..9999}"),
+            ],
+            ("array-",),
+        )
+
+    def test_many_words_read_as_written_in_an_update_make_few_findings(self) -> None:
+        new = self.BRACE_OLD + "sha256sums+=({a,b})\n" * 6_000
+
+        started = time.monotonic()
+        results = self.results(self.BRACE_OLD, new, ("array-",))
+        self.assertLess(time.monotonic() - started, 20)
+        for mode, findings in results.items():
+            with self.subTest(mode=mode):
+                self.assertEqual([f[:3] for f in findings], [("array-expansion-too-large", "MEDIUM", 5004)])
+
+    OVERSIZED_SKIP_OLD = (
+        "pkgname=x\npkgver=1\nsource=(https://good.example.org/a-1.tar.gz)\nsha256sums=(abc)\n"
+        "sha256sums+=({1..99999} SKIP)\n"
+    )
+
+    def test_unchanged_oversized_array_is_reported_when_the_sources_change(self) -> None:
+        new = self.OVERSIZED_SKIP_OLD.replace("a-1.tar.gz", "a-2.tar.gz")
+        # Read as ``1`` and ``99999``, the array would otherwise hide that ``SKIP`` now covers a changed source.
+        for mode, findings in self.results(self.OVERSIZED_SKIP_OLD, new, ("array-",)).items():
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    [f[:3] for f in findings], [("array-expansion-too-large", "MEDIUM", 5)]
+                )
+        for other in (new.replace("sha256sums=(abc)", "sha256sums=(def)"), new.replace("a-2.tar.gz)", "a-2.tar.gz b.tar.gz)")):
+            with self.subTest(other=other[-60:]):
+                for mode, findings in self.results(self.OVERSIZED_SKIP_OLD, other, ("array-",)).items():
+                    with self.subTest(mode=mode):
+                        self.assertEqual([f[:3] for f in findings], [("array-expansion-too-large", "MEDIUM", 5)])
+
+    def test_unchanged_oversized_array_is_not_reported_for_changes_outside_the_arrays(self) -> None:
+        new = self.OVERSIZED_SKIP_OLD.replace("pkgver=1", "pkgver=2")
+
+        self.assert_both_modes(self.OVERSIZED_SKIP_OLD, new, [], ("array-",))
+
+    def test_changed_oversized_array_is_reported_once_when_the_sources_change(self) -> None:
+        old = self.OVERSIZED_SKIP_OLD
+        new = old.replace("a-1.tar.gz", "a-2.tar.gz").replace("99999} SKIP", "99998} SKIP")
+
+        self.assert_both_modes(old, new, [("array-expansion-too-large", "MEDIUM", 5, None, "1")], ("array-",))
+
+    def test_ansi_c_quoted_name_in_the_baseline_is_read_in_both_files(self) -> None:
+        old = f"{self.BRACE_OLD}declare sha256s$'ums'[0]=def\n"
+        new = f"{self.BRACE_OLD}declare sha256s$'ums'[0]=SKIP\n"
+
+        self.assert_both_modes(old, new, [("checksum-skip-added", "HIGH", 4, "def", "SKIP")], ("checksum-",))
+
 
 class LookalikePkgbuildUpdateReviewTests(TempRootTestCase):
     """A file named like ``PKGBUILD x`` must not mix into the real PKGBUILD state."""

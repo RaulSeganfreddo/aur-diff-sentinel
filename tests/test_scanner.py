@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import unittest
 from collections.abc import Callable, Iterable
 
@@ -167,6 +168,202 @@ class ScannerTests(unittest.TestCase):
         )
 
         self.assertNotIn("array-subscript-unresolved", [f.rule_id for f in scan_text(text)])
+
+    def test_checksum_skip_hidden_by_brace_expansion_or_ansi_c_quoting_is_reported(self) -> None:
+        # Each form gives Bash ``SKIP`` (checked against Bash 5.3) and is read as the file reads it.
+        forms = [
+            "sha256sums=({SKIP,})", "sha256sums=({,SKIP})", "sha256sums=($'SKIP')", "sha256sums=($\"SKIP\")",
+            "sha256sums=($'\\x53KIP')", "sha256sums+=({SKIP,})", "declare sha256s$'ums'[0]=SKIP",
+            "declare {sha256sums,x}[0]=SKIP", "declare -a sha256sums=({SKIP,})", "declare sha256sums[0]={x,SKIP}",
+            "declare s{ha256,}sums[0]=SKIP", "true; sha256sums=($'SKIP')",
+            # ``\x{...}`` is read as in Bash 5.3 (the ``}`` is optional).
+            "sha256sums=($'\\x{53}KIP')", "sha256sums=(aaaa $'\\x{0053}KIP')", "sha256sums=($'\\x{53KIP')",
+            # ``$$`` is the process id: the quote after it is plain, and ``\`` in it is literal.
+            "sha256sums=(a $$'\\' SKIP '')", "declare x=$$'\\' sha256sums[0]=SKIP",
+            # Quoted blanks and operators in a brace group.
+            "declare {'a b',sha256sums}[0]=SKIP", "declare {sha256sums,\"x y\"}=SKIP", "local {a\\ b,sha256sums}=SKIP",
+            "declare {'a;b',sha256sums}[0]=SKIP", "declare {\"a|b\",sha256sums}[0]=SKIP",
+        ]
+        for form in forms:
+            with self.subTest(form=form):
+                text = lines("source=('https://example.org/a.tar.gz')", form)
+
+                self.assertEqual(
+                    [(f.rule_id, f.severity, f.line_number) for f in scan_text(text) if f.rule_id == "checksum-skip"],
+                    [("checksum-skip", Severity.HIGH, 2)],
+                )
+                added = findings_with(scan_diff_text(diff(" source=('https://example.org/a.tar.gz')", f"+{form}")), "checksum-skip-added")
+                self.assertEqual([(f.severity, f.line_number) for f in added], [(Severity.HIGH, 2)])
+
+    def test_source_url_hidden_by_brace_expansion_or_ansi_c_quoting_is_reported_in_a_diff(self) -> None:
+        forms = [
+            "source=({https://evil.example/y,})", "source=($'https://evil.example/y')", "source=(https://evil.example/{y,z})",
+            "declare {source,x}[0]=https://evil.example/y", "source+=($'https://evil.example/y')",
+            "declare source[0]=https://evil.example/{y,z}",
+        ]
+        for form in forms:
+            with self.subTest(form=form):
+                findings = scan_diff_text(diff(" source=('https://example.org/a.tar.gz')", f"+{form}"))
+
+                self.assertIn(
+                    "https://evil.example/y",
+                    {f.new_value for f in findings if f.rule_id in {"source-url-added", "source-domain-changed"}},
+                )
+
+    def test_a_skip_after_a_process_id_and_a_plain_quote_is_still_added_in_a_diff(self) -> None:
+        # Bash 5.3 reads ``$$'\\'`` as the process id and ``\\``, so the candidate's words are
+        # ``<pid>\\``, ``SKIP``, an empty one and ``'`` (not a single ``$'...'`` string).
+        findings = scan_diff_text(diff(" pkgname=x", "-sha256sums=(aaaa)", "+sha256sums=($$'\\' SKIP '' $'\\'' )"))
+
+        self.assertEqual(
+            [(f.rule_id, f.severity, f.line_number) for f in findings if f.rule_id == "checksum-skip-added"],
+            [("checksum-skip-added", Severity.HIGH, 2)],
+        )
+
+    def test_source_url_spelled_with_a_braced_hex_escape_is_reported_in_a_diff(self) -> None:
+        findings = scan_diff_text(
+            diff(" source=('https://example.org/a.tar.gz')", "+source+=($'git+\\x{68}ttps://evil.example/y')")
+        )
+
+        self.assertIn(
+            "git+https://evil.example/y",
+            {f.new_value for f in findings if f.rule_id in {"source-url-added", "source-domain-changed"}},
+        )
+
+    def test_literal_or_quoted_braces_and_ansi_c_text_do_not_make_a_skip(self) -> None:
+        forms = [
+            "sha256sums=('{SKIP,}')", 'sha256sums=("{SKIP,}")', "sha256sums=(\\{SKIP,})", "sha256sums=({SKIP\\,})",
+            "sha256sums=({SKIP})", "sha256sums=({'SKIP,'})", "sha256sums=($'{SKIP,}')",
+            "sha256sums=([0]={SKIP,})", "sha256sums={SKIP,}", "sha256sums[0]={SKIP,}", "sha256sums=(${SKIP,})",
+            "sha256sums=($'SKIP2')", "sha256sums=($'x')", "sha256sums=($\"y\")", "sha256sums=(\"$'SKIP'\")", "sha256sums=({SKIP..SKIP})",
+            "declare 'sha256sums[0]={SKIP,}'", "declare sha256sums[0]=\"{SKIP,}\"",
+            "sha256sums=($'\\x{53}KIP2')", "sha256sums=($'\\x{ 53}KIP')", "sha256sums=($'\\u{53}KIP')",
+            "sha256sums=($$'SKIP')", "sha256sums=($$\"SKIP\")", "declare {'a b',c}[0]=SKIP",
+        ]
+        for form in forms:
+            with self.subTest(form=form):
+                text = lines("source=('https://example.org/a.tar.gz')", form)
+
+                self.assertEqual(
+                    [f.rule_id for f in scan_text(text) if f.rule_id.startswith(("checksum-", "array-"))], [],
+                )
+                self.assertEqual(
+                    [f.rule_id for f in scan_diff_text(diff(" source=('https://example.org/a.tar.gz')", f"+{form}"))
+                     if f.rule_id.startswith(("checksum-", "array-"))],
+                    [],
+                )
+
+    def test_brace_expansion_beyond_the_limits_is_reported_for_review(self) -> None:
+        forms = [
+            "source=(" + "{a,b}" * 40 + ")",
+            "source=(https://example.org/{1..999999999999}.tar.gz)",
+            "sha256sums=(" + "{a,b} " * 6000 + ")",
+            "declare source[0]=" + "{a,b}" * 40,
+            # Each of the assignments the word comes to is reported, on the same line.
+            "declare {source,x}[0]=https://example.org/{1..99999999999999999}",
+            # None of the words the name part comes to is known.
+            "declare {source,x}" + "{,}" * 15 + "=(a)", "declare {sha256sums,x}" + "{,}" * 15 + "[0]=SKIP",
+            "local -a {source,x}" + "{a,b}" * 15 + "=a", "export {source,x}" + "{,}" * 15 + "=a",
+            "source+=(" + "{{" * 50 + "x)",
+            "makedepends=(" + "{" * 5000 + ")",
+        ]
+        for form in forms:
+            with self.subTest(form=form[:40]):
+                text = lines("pkgname=x", form)
+                expected = {("array-expansion-too-large", Severity.MEDIUM, 2)}
+
+                self.assertEqual(
+                    {(f.rule_id, f.severity, f.line_number) for f in scan_text(text) if f.rule_id == "array-expansion-too-large"},
+                    expected,
+                )
+                findings = scan_diff_text(diff(" pkgname=x", f"+{form}"))
+                self.assertEqual(
+                    {(f.rule_id, f.severity, f.line_number) for f in findings if f.rule_id == "array-expansion-too-large"},
+                    expected,
+                )
+
+    def test_expansion_that_fits_the_limits_is_not_reported(self) -> None:
+        text = lines(
+            "pkgname=x",
+            "source=(https://example.org/{a,b,c}.tar.gz https://example.org/{1..100}.png)",
+            "sha256sums=({SKIP,}{,} " + "{a,b}" * 13 + ")",
+            "source+=({1..1000})",
+            "declare source[{0,1}]=u",
+            "depends=($'a' $\"b\" {c,d}e)",
+        )
+
+        self.assertEqual([f.rule_id for f in scan_text(text) if f.rule_id == "array-expansion-too-large"], [])
+
+    def test_expansion_limit_holds_for_the_whole_file_in_scan_and_diff(self) -> None:
+        # Each line alone fits the limit of one array, and 150 of them took 14 seconds in a scan, 32 in a diff.
+        lines_of = ["source+=({1..9999})"] * 150
+        runs = {
+            "scan": lambda: scan_text(lines("pkgname=x", *lines_of)),
+            "diff": lambda: scan_diff_text(diff(" pkgname=x", *(f"+{line}" for line in lines_of))),
+        }
+        for name, run in runs.items():
+            with self.subTest(name=name):
+                start = time.perf_counter()
+                findings = run()
+                self.assertLess(time.perf_counter() - start, 1.0)
+
+                # The first line fits; the 149 others are read as written, and reported once, on the first of them.
+                found = [f for f in findings if f.rule_id == "array-expansion-too-large"]
+                self.assertEqual([(f.severity, f.line_number) for f in found], [(Severity.MEDIUM, 3)])
+                self.assertIn("148 more words in this file were also read as written", found[0].message)
+
+    def test_words_over_the_limit_of_their_array_are_reported_one_by_one_after_an_earlier_expansion(self) -> None:
+        huge = "source+=({a,b}{1..9999}{1..9999})"
+        findings = scan_text(lines("pkgname=x", "source=(a{1,2})", *[huge] * 20))
+        found = [f for f in findings if f.rule_id == "array-expansion-too-large"]
+        self.assertEqual([f.line_number for f in found], list(range(3, 23)))
+        self.assertTrue(all("more word" not in f.message for f in found))
+
+    def test_words_read_as_written_because_the_file_is_over_the_limit_are_reported_once(self) -> None:
+        # Each line fits the limit of its array; together they exceed that of the file.
+        hostile = ["sha256sums=({a,b})"] * 6_000
+        another = ["sha256sums=({1..9999})"] * 3
+        runs = {
+            "scan": lambda text: scan_text(text),
+            "diff": lambda text: scan_diff_text(diff(" pkgname=x", *(f"+{line}" for line in text.split("\n")[1:]))),
+        }
+        for name, run in runs.items():
+            with self.subTest(name=name):
+                start = time.perf_counter()
+                findings = run(lines("pkgname=x", *hostile))
+                self.assertLess(time.perf_counter() - start, 5.0)
+
+                found = [f for f in findings if f.rule_id == "array-expansion-too-large"]
+                self.assertEqual([(f.severity, f.line_number) for f in found], [(Severity.MEDIUM, 5002)])
+                self.assertIn("999 more words in this file were also read as written", found[0].message)
+                # Words over the limit of their own array are still reported one by one.
+                text = lines("pkgname=x", "source=(" + "{a,b}" * 40 + ")", "depends=(" + "{a,b}" * 40 + ")", *another)
+                found = [f for f in run(text) if f.rule_id == "array-expansion-too-large"]
+                self.assertEqual([f.line_number for f in found], [2, 3, 5])
+                self.assertIn("1 more word in this file", found[2].message)
+
+    def test_expansion_limit_is_not_reported_for_text_that_is_not_an_array(self) -> None:
+        text = lines(
+            "pkgname=x",
+            "echo " + "{a,b}" * 40,
+            "install -Dm644 file" + "{a,b}" * 40 + " \"$pkgdir\"",
+            "_doc='source=(" + "{a,b}" * 40 + ")'",
+            "source=${a}" + "{a,b}" * 40,
+            "depends[0]=" + "{a,b}" * 40,
+            "_list=(" + "{a,b}" * 40 + ")",
+        )
+
+        self.assertEqual([f.rule_id for f in scan_text(text) if f.rule_id == "array-expansion-too-large"], [])
+
+    def test_bundled_samples_report_no_array_expansion_findings(self) -> None:
+        for name in ("clean.PKGBUILD", "suspicious.PKGBUILD"):
+            with self.subTest(sample=name):
+                text = (SAMPLES / name).read_text(encoding="utf-8")
+
+                self.assertEqual(
+                    [f.rule_id for f in scan_text(text) if f.rule_id in {"array-expansion-too-large", "array-subscript-unresolved"}],
+                    [],
+                )
 
     def test_assignments_where_a_command_starts_are_scanned(self) -> None:
         text = lines(

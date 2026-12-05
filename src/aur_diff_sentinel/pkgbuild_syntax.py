@@ -8,6 +8,15 @@ from enum import Enum
 from typing import NamedTuple, TypeVar
 from urllib.parse import ParseResult, urlparse
 
+from aur_diff_sentinel.bash_expansion import (
+    SYNTAX_CHARS,
+    ExpansionBudget,
+    UnquotedWord,
+    decode_ansi_c,
+    expand_braces,
+    unquote_word,
+)
+
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 # Bash and makepkg tell ``source`` from ``SOURCE``, so the names are matched
@@ -23,6 +32,16 @@ ARRAY_START_RE = re.compile(rf"^\s*({_ARRAY_NAMES})\s*(\+?=)\s*(.*)$")
 _ARRAY_NAME_RE = re.compile(_ARRAY_NAMES)
 # An array name followed by a subscript or an assignment operator, outside a ``${...}`` or ``$name``.
 _QUOTE_CHARS_RE = re.compile(r"[\\'\"]")
+# What a word needs to spell something else: ``$'`` or ``$"``, or a ``{`` that is no ``${``.
+_SPELLING_RE = re.compile(r"\$['\"]|(?<!\$)\{|(?<=\\\$)\{")
+# The characters that end a word of a command line (see ``_word_end``), and a word without any that quote or expand.
+_SEPARATORS = " \t\r;&|()<>"
+_SEPARATORS_RE = re.compile(r"[ \t\r;&|()<>]+")
+_PLAIN_WORD_RE = re.compile(r"[^ \t\r;&|()<>'\"\\`$]+")
+# Expansions of a word, for the readers' gate: beyond them the word may spell anything.
+_SPELLED_BUDGET = (64, 4096)
+# How many words of a text the gate reads for what they spell, before it takes any text for a command form.
+_SPELLED_WORDS = 2000
 _ARRAY_NAME_USE_RE = re.compile(rf"(?<![\w${{#!])(?:{_ARRAY_NAMES})(\[|\+?=)")
 SOURCE_ARRAY_RE = re.compile(rf"^source(?P<suffix>{_SUFFIX})?$")
 DEPENDENCY_ARRAY_RE = re.compile(rf"^(?P<group>depends|makedepends|checkdepends|optdepends)(?P<suffix>{_SUFFIX})?$")
@@ -31,11 +50,16 @@ QUOTED_VALUE_RE = re.compile(r"""(['"])(.*?)\1""")
 
 
 class LineState(NamedTuple):
-    """How a line of an array starts: inside a quote, at the start of a word, inside a ``[subscript]``."""
+    """How a line of an array starts: inside a quote, at the start of a word, inside a ``[subscript]``.
+
+    The quote is ``'``, ``"`` or ``"$'"`` (for ``$'...'``). ``dollar`` is set
+    when the line before ended in ``$`` and a backslash, which Bash joins to this line.
+    """
 
     quote: str | None = None
     word_start: bool = True
     subscript_depth: int = 0
+    dollar: bool = False
 
 
 LINE_START = LineState()
@@ -50,8 +74,10 @@ class ArrayReader(Enum):
 
     ``LEGACY`` reads each line on its own: quotes never continue onto the next
     line, a backslash escapes everywhere and ``#`` is an ordinary character.
-    ``BASH`` follows Bash (see ``scan_array_line``). ``LEGACY`` is the default.
-    Both read only assignments at the start of a line.
+    ``BASH`` follows Bash (see ``scan_array_line``): it also decodes ``$'...'``
+    and expands braces in the words of ``name=(...)`` (see ``expand_braces``),
+    which ``LEGACY`` never does. ``LEGACY`` is the default. Both read only
+    assignments at the start of a line.
 
     ``BASH_COMMANDS`` reads arrays as ``BASH`` does, but finds assignments
     wherever a line starts a command (see ``_command_assignments``): after
@@ -79,10 +105,86 @@ def array_readers(*texts: str) -> tuple[ArrayReader, ...]:
     aside). Elsewhere ``BASH_COMMANDS`` finds only the assignments ``BASH``
     reads, so it is left out to keep the cost of ordinary files.
     """
-    # A declare argument names its array once quotes are removed, as in ``s'ource'=x``.
-    if any(_has_command_form(text) or _has_command_form(_QUOTE_CHARS_RE.sub("", text)) for text in texts):
+    if any(_has_command_form_in(text) for text in texts):
         return (*ARRAY_READERS, ArrayReader.BASH_COMMANDS)
     return ARRAY_READERS
+
+
+def _has_command_form_in(text: str) -> bool:
+    """Whether ``text`` has a command form, also once its words are quote-removed and expanded.
+
+    A declare argument names its array once quotes are removed, as in
+    ``s'ource'=x``, or ``$'...'`` is decoded and braces are expanded, as in
+    ``declare {source,x}[0]=u``. Only the lines with such a word are read
+    again, split into words as ``_command_assignments`` does.
+    """
+    if _has_command_form(text) or _has_command_form(_QUOTE_CHARS_RE.sub("", text)):
+        return True
+    done = 0
+    allowance = _SPELLED_WORDS
+    for match in _SPELLING_RE.finditer(text):
+        if match.start() < done:
+            continue
+        start = text.rfind("\n", 0, match.start()) + 1
+        done = text.find("\n", match.end())
+        done = len(text) if done < 0 else done
+        line = text[start:done]
+        # The name of an array is followed by ``[`` or ``=``, which no expansion makes but a ``$'...'`` can.
+        if "=" not in line and "[" not in line and "$'" not in line:
+            continue
+        view, too_large, words = _spelled_line(line, allowance)
+        allowance -= words
+        if too_large or (view is not None and _has_command_form(view)):
+            return True
+    return False
+
+
+def _spelled_line(line: str, allowance: int) -> tuple[str | None, bool, int]:
+    """Return ``line`` with each word quote-removed and brace-expanded, and what that took.
+
+    Also returned are whether a word is too large and how many words were read.
+    The line is ``None`` when no word changes. A word is a limited expansion:
+    beyond its limits, or more than ``allowance`` words, it may spell anything.
+    """
+    spelled: list[tuple[int, int, str]] = []
+    too_large = False
+    words = 0
+    index, length = 0, len(line)
+    while index < length:
+        if (separator := _SEPARATORS_RE.match(line, index)) is not None:
+            index = separator.end()
+            continue
+        start = index
+        plain = _PLAIN_WORD_RE.match(line, index)
+        if plain is not None and (plain.end() == length or line[plain.end()] in _SEPARATORS):
+            index = plain.end()
+        else:
+            index = max(_word_end(line, index)[0], index + 1)
+        word = line[start:index]
+        # Only ``$'...'``, ``$"..."`` and a brace group with a ``,`` or ``..`` spell anything else.
+        if "$'" not in word and '$"' not in word and not ("{" in word and ("," in word or ".." in word)):
+            continue
+        words += 1
+        if words > allowance:
+            return None, True, words
+        unquoted = unquote_word(word)
+        expansion = expand_braces(unquoted, ExpansionBudget(*_SPELLED_BUDGET))
+        if expansion is None:
+            spelling = unquoted.text
+        else:
+            too_large |= expansion.oversized
+            spelling = " ".join(expansion.words)
+        if spelling != word:
+            spelled.append((start, index, spelling))
+    if not spelled:
+        return None, too_large, words
+    pieces: list[str] = []
+    position = 0
+    for start, end, spelling in spelled:
+        pieces += (line[position:start], spelling)
+        position = end
+    pieces.append(line[position:])
+    return "".join(pieces), too_large, words
 
 
 def _has_command_form(text: str) -> bool:
@@ -147,6 +249,13 @@ class ParsedArray:
     # Read only up to the end of a diff hunk: the closing ``)`` lies outside it,
     # so the values are a prefix of the array (see ``ArrayCollector.flush``).
     partial: bool = False
+    # The first word whose brace expansion is cut short by a limit (see ``expand_braces``): it is read
+    # as written, or as the first and last of a numeric sequence.
+    oversized: ArrayValue | None = None
+    # The first word read literally because the budget of the whole text was spent (see ``Expansion.spent``),
+    # and how many words of this array were: they are reported together, not one by one.
+    spent: ArrayValue | None = None
+    spent_words: int = 0
 
     @property
     def suffix(self) -> str:
@@ -180,6 +289,8 @@ class ArrayCollector:
         self.sign = sign
         self.reader = reader
         self.active: _ArrayBlock | None = None
+        # What brace expansion may still produce in all the text this collector reads.
+        self.budget = ExpansionBudget()
         # How the line goes on after the active array closes (``BASH_COMMANDS`` only).
         self._resume = _CommandMode.COMMAND
 
@@ -213,7 +324,12 @@ class ArrayCollector:
             array = self._feed_line_start(content, line_number, filename, changed)
             return [] if array is None else [array]
 
-        for assignment in _command_assignments(content, start, mode):
+        for assignment in _command_assignments(content, start, mode, self.budget):
+            if not assignment.name:
+                arrays.append(
+                    _oversized_array(assignment, line_number, content, filename=filename, sign=self.sign, changed=changed)
+                )
+                continue
             if not assignment.compound:
                 arrays.append(
                     _element_array(assignment, line_number, content, filename=filename, sign=self.sign, changed=changed)
@@ -225,7 +341,7 @@ class ArrayCollector:
             if closing is None and not assignment.whole:
                 self.active, self._resume = block, assignment.mode
                 break
-            arrays.append(_parsed_array(block))
+            arrays.append(_parsed_array(block, self.budget))
         return arrays
 
     def _feed_line_start(
@@ -240,7 +356,7 @@ class ArrayCollector:
         if "(" in rest and closing is None:
             self.active = block
             return None
-        return _parsed_array(block)
+        return _parsed_array(block, self.budget)
 
     def _block(
         self, name: str, operator: str, line_number: int, content: str, filename: str | None, changed: bool
@@ -269,14 +385,14 @@ class ArrayCollector:
             return None
         self.active = None
         block.partial = True
-        return _parsed_array(block)
+        return _parsed_array(block, self.budget)
 
     def _finish(self) -> ParsedArray:
         block = self.active
         if block is None:
             raise RuntimeError("array collector has no active block")
         self.active = None
-        return _parsed_array(block)
+        return _parsed_array(block, self.budget)
 
 
 def physical_lines(text: str, *, keepends: bool = False) -> list[str]:
@@ -351,7 +467,12 @@ def merge_array_assignments(
                 offset = len(values)
                 values.extend(replace(value, index=offset + value.index) for value in assignment.values)
         partial = any(assignment.partial for assignment in appended)
-        merged[array_key] = replace(array, values=tuple(values), elements=elements, partial=partial)
+        oversized = next((assignment.oversized for assignment in appended if assignment.oversized), None)
+        spent = next((assignment.spent for assignment in appended if assignment.spent), None)
+        merged[array_key] = replace(
+            array, values=tuple(values), elements=elements, partial=partial, oversized=oversized,
+            spent=spent, spent_words=sum(assignment.spent_words for assignment in appended),
+        )
     return merged
 
 
@@ -422,8 +543,8 @@ def _bash_array_values(assignments: Iterable[Iterable[ArrayElement]]) -> tuple[l
     return values, placed
 
 
-def _parsed_array(block: _ArrayBlock) -> ParsedArray:
-    words = _legacy_array_words(block) if block.reader is ArrayReader.LEGACY else _bash_array_words(block)
+def _parsed_array(block: _ArrayBlock, budget: ExpansionBudget) -> ParsedArray:
+    words = _legacy_array_words(block) if block.reader is ArrayReader.LEGACY else _bash_array_words(block, budget)
     values = [
         ArrayValue(
             name=block.name,
@@ -436,12 +557,15 @@ def _parsed_array(block: _ArrayBlock) -> ParsedArray:
         )
         for index, word in enumerate(words)
     ]
+    all_values = values
     elements: tuple[ArrayElement, ...] = ()
     if any(word.subscript is not None for word in words):
         elements = tuple(
             ArrayElement(value, word.subscript, word.append) for value, word in zip(values, words, strict=True)
         )
         values, _placed = _bash_array_values([elements])
+    oversized = next((value for value, word in zip(all_values, words, strict=True) if word.oversized), None)
+    spent = next((value for value, word in zip(all_values, words, strict=True) if word.spent), None)
     return ParsedArray(
         name=block.name,
         operator=block.operator,
@@ -454,6 +578,9 @@ def _parsed_array(block: _ArrayBlock) -> ParsedArray:
         end_line_number=block.lines[-1][0],
         elements=elements,
         partial=block.partial,
+        oversized=oversized,
+        spent=spent,
+        spent_words=sum(word.spent for word in words),
     )
 
 
@@ -464,6 +591,10 @@ class _Word(NamedTuple):
     # The text inside a leading ``[subscript]=`` (``None`` without one), and whether it was ``+=``.
     subscript: str | None = None
     append: bool = False
+    # Cut short because its brace expansion exceeds the limit of its array, or ``spent``: read literally
+    # because the budget of the whole text was used up.
+    oversized: bool = False
+    spent: bool = False
 
 
 def _legacy_array_words(block: _ArrayBlock) -> list[_Word]:
@@ -490,19 +621,24 @@ def _without_continuation(value_text: str) -> str:
     return value_text
 
 
-def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
+def _bash_array_words(block: _ArrayBlock, total: ExpansionBudget) -> list[_Word]:
     """Split a whole array into words as Bash does.
 
     Quotes, comments and the closing ``)`` follow ``scan_array_line``, but over
     all the lines at once, so a word continues on the next line inside quotes
     or after a trailing backslash (Bash removes backslash-newline). Inside
     double quotes a backslash escapes only ``$``, a backquote, ``"``, ``\\``
-    and the newline. A carriage return ends a word, as ``shlex`` reads it. Each
-    word keeps the line it starts on.
+    and the newline. ``$'...'`` is decoded (``decode_ansi_c``) and ``$"..."`` is
+    read as ``"..."``. A carriage return ends a word, as ``shlex`` reads it.
+    Each word keeps the line it starts on.
 
     A ``[`` that starts a word opens a subscript, which runs to the matching
     ``]`` across blanks, ``)``, ``#`` and lines. Followed by an unquoted ``=``
     or ``+=`` it makes the word an assignment, which ``_array_word`` splits.
+
+    A word of ``(...)`` that is no assignment goes through brace expansion
+    (``expand_braces``), as Bash does for ``name=(...)``; its limits are those
+    of one array, and of ``total`` for all the arrays of the text.
     """
     words: list[_Word] = []
     word: list[str] | None = None
@@ -514,41 +650,106 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
     after_subscript = ""  # "]" right after the subscript, "+" after ``]+``
     assignment: _Assignment | None = None
     closed = False
+    expandable = _first_text(block).startswith("(")
+    budget = ExpansionBudget(total=total)
+    # The positions in the word of its quoted special characters and of its quotes, for ``expand_braces``.
+    protected: set[int] = set()
+    quotes: list[int] = []
+    ansi: list[str] = []  # the text of the ``$'...'`` being read
+    # The last character was a ``$`` of the word that ends an odd run of them: ``$'`` and ``$"`` are quotes
+    # after it, while ``$$'`` is the process id and a plain quote.
+    after_dollar = False
     chars = _array_chars(block)
+
+    def end_word() -> None:
+        nonlocal word, subscript, assignment
+        text = "".join(word or ())
+        expansion = None
+        if expandable and assignment is None and "{" in text:
+            expansion = expand_braces(UnquotedWord(text, protected, quotes), budget)
+        if expansion is None:
+            words.append(_array_word(text, word_line, assignment))
+        else:
+            words.extend(
+                _Word(value, *word_line, oversized=expansion.oversized and not expansion.spent, spent=expansion.spent)
+                for value in expansion.words
+            )
+        word, subscript, assignment = None, None, None
+        protected.clear()
+        quotes.clear()
+
     for char, line in chars:
         if depth and subscript is not None:
             subscript.append(char)
+        dollar, after_dollar = after_dollar, False
         # Bash removes backslash-newline first, so it keeps ``]`` or ``]+`` waiting for ``=``.
         held = after_subscript
         if after_subscript:
             if char == "=" and subscript is not None and word is not None:
                 assignment = _Assignment("".join(subscript), len("".join(word)) + 1, after_subscript == "+")
             after_subscript = "+" if char == "+" and after_subscript == "]" else ""
+        literal = False
+        if quote == "$'":
+            if char == "'":
+                quote = None
+                for decoded in decode_ansi_c("".join(ansi)):
+                    if decoded in SYNTAX_CHARS and word is not None:
+                        protected.add(len(word))
+                    if word is not None:
+                        word.append(decoded)
+                ansi.clear()
+                if word is not None:
+                    quotes.append(len(word))
+                continue
+            ansi.append(char)
+            if char == "\\":
+                ansi.append(next(chars, ("\n", line))[0])
+            continue
         if quote == "'":
             if char == "'":
                 quote = None
+                if word is not None:
+                    quotes.append(len(word))
                 continue
+            literal = True
         elif quote == '"':
             if char == '"':
                 quote = None
+                if word is not None:
+                    quotes.append(len(word))
                 continue
+            literal = True
             if char == "\\":
                 following = next(chars, ("\n", line))[0]
                 if following == "\n":
                     continue
-                char = following if following in _DOUBLE_QUOTE_ESCAPES else char + following
+                if following in _DOUBLE_QUOTE_ESCAPES:
+                    char = following
+                else:
+                    word.append(char)
+                    char = following
         elif char == "\\":
             char = next(chars, ("\n", line))[0]
             if char == "\n":
                 if depth and subscript is not None:
                     subscript.pop()
                 after_subscript = held
+                after_dollar = dollar
                 continue
             word_start = False
+            literal = True
+            if word is None:
+                word, word_line = [], line
+            quotes.append(len(word))
         elif char in {"'", '"'}:
-            quote = char
+            if word is None:
+                word, word_line = [], line
+            elif dollar and word:
+                word.pop()
+            quote = "$'" if char == "'" and dollar else char
+            quotes.append(len(word))
             word_start = False
-            char = ""
+            continue
         elif depth:
             if char == "[":
                 depth += 1
@@ -557,6 +758,7 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
                 if not depth and subscript is not None:
                     subscript.pop()
                     after_subscript = "]"
+            after_dollar = char == "$" and not dollar
         elif char == "[" and word_start:
             depth = 1
             word_start = False
@@ -568,18 +770,26 @@ def _bash_array_words(block: _ArrayBlock) -> list[_Word]:
             if char == "#":
                 char = next((c for c, _line in chars if c == "\n"), "\n")
             if word is not None:
-                words.append(_array_word("".join(word), word_line, assignment))
-                word, subscript, assignment = None, None, None
+                end_word()
             word_start = char != "\r"
             continue
         else:
             word_start = char in _WORD_BREAKS
+            after_dollar = char == "$" and not dollar
         if word is None:
             word, word_line = [], line
+        if literal and char in SYNTAX_CHARS:
+            protected.add(len(word))
         word.append(char)
+    if quote == "$'" and ansi:
+        for decoded in decode_ansi_c("".join(ansi)):
+            if decoded in SYNTAX_CHARS and word is not None:
+                protected.add(len(word))
+            if word is not None:
+                word.append(decoded)
     # Each line ends with a newline, so a partial array still in a word was cut inside it.
     if word is not None and (closed or not block.partial):
-        words.append(_array_word("".join(word), word_line, assignment))
+        end_word()
     return words
 
 
@@ -646,16 +856,20 @@ def _subscript_end(text: str, start: int = 0) -> int | None:
     return None
 
 
+def _first_text(block: _ArrayBlock) -> str:
+    """Return the first line of an array from its ``(``, or from the value of a line-start assignment."""
+    if block.first_text is not None:
+        return block.first_text
+    assignment = ARRAY_START_RE.match(block.line_content)
+    return assignment.group(3) if assignment else block.line_content
+
+
 def _array_chars(block: _ArrayBlock) -> Iterator[tuple[str, tuple[int, str]]]:
     """Yield each character of an array after its ``(``, with its line, newlines included."""
     for position, (line_number, content, _state) in enumerate(block.lines):
         text = content
         if position == 0:
-            if block.first_text is not None:
-                text = block.first_text
-            else:
-                assignment = ARRAY_START_RE.match(content)
-                text = assignment.group(3) if assignment else content
+            text = _first_text(block)
             if text.startswith("("):
                 text = text[1:]
         line = (line_number, content)
@@ -685,6 +899,10 @@ class _CommandAssignment(NamedTuple):
     subscript: str = "0"
     # A compound value read from a string: it never goes on to the next line.
     whole: bool = False
+    # The word it comes from exceeds a limit of brace expansion (see ``expand_braces``), or ``spent``: it was
+    # read literally because the budget of the whole text was used up.
+    oversized: bool = False
+    spent: bool = False
 
 
 # Those that read a value such as ``'(a b)'`` of an array as a compound one, then the others.
@@ -705,7 +923,9 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _REDIRECTION_RE = re.compile(r"[0-9]*(?:&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)-?")
 
 
-def _command_assignments(content: str, index: int, mode: _CommandMode) -> Iterator[_CommandAssignment]:
+def _command_assignments(
+    content: str, index: int, mode: _CommandMode, total: ExpansionBudget
+) -> Iterator[_CommandAssignment]:
     """Yield the assignments to array names that start a command in ``content`` from ``index``.
 
     The line is split into words and operators with Bash quoting, and only
@@ -733,6 +953,8 @@ def _command_assignments(content: str, index: int, mode: _CommandMode) -> Iterat
     reject a subscript.
     """
     length = len(content)
+    budget = ExpansionBudget(total=total)
+    unreadable = False  # a word cut short by a limit has been yielded as ``_oversized_array`` reads it
     # ``time`` or its ``-p`` just before, which may be followed by ``-p`` (after ``time``) and ``--``.
     after_time = ""
     after_wrapper = False
@@ -782,15 +1004,25 @@ def _command_assignments(content: str, index: int, mode: _CommandMode) -> Iterat
                 assignment = (*assignment[:3], end)
             else:
                 index = max(end, index + 1)
-                word = _remove_quotes(word + open_quote)
-                if (found := _assignment_word(word, 0)) is not None:
-                    name, subscript, operator, value_start = found
-                    reparsing = mode is _CommandMode.DECLARATION
+                reparsing = mode is _CommandMode.DECLARATION
+                for text, oversized, spent in _expanded_word(word + open_quote, budget):
+                    found = _assignment_word(text, 0)
                     # export and readonly reject a subscript.
-                    if _ARRAY_NAME_RE.fullmatch(name) and (subscript is None or reparsing):
+                    if found is not None and _ARRAY_NAME_RE.fullmatch(found[0]) and (found[1] is None or reparsing):
+                        name, subscript, operator, value_start = found
                         deferred.append(
-                            _element_assignment(name, subscript, operator, mode, word[value_start:], reparsing=reparsing)
+                            _element_assignment(
+                                name, subscript, operator, mode, text[value_start:],
+                                reparsing=reparsing, oversized=oversized, spent=spent,
+                            )
                         )
+                    elif spent:
+                        # Each such word is counted, and reported with the others of its file.
+                        deferred.append(_CommandAssignment("", "+=", mode, False, text, spent=True))
+                    elif oversized and not unreadable:
+                        # What the word comes to is not known, and may assign an array: report the line once.
+                        unreadable = True
+                        deferred.append(_CommandAssignment("", "+=", mode, False, text, oversized=True))
                 continue
         if assignment is not None:
             name, subscript, operator, value_start = assignment
@@ -853,15 +1085,73 @@ def _compound_end(content: str, start: int) -> int | None:
 
 
 def _element_assignment(
-    name: str, subscript: str | None, operator: str, mode: _CommandMode, text: str, *, reparsing: bool
+    name: str,
+    subscript: str | None,
+    operator: str,
+    mode: _CommandMode,
+    text: str,
+    *,
+    reparsing: bool,
+    oversized: bool = False,
+    spent: bool = False,
 ) -> _CommandAssignment:
     """The assignment of ``text``, quotes removed, to ``name`` or one of its elements.
 
     With ``reparsing`` (``declare`` and its kin) a value that is ``(...)`` is a compound one.
     """
     if reparsing and subscript is None and text.startswith("(") and text.endswith(")"):
-        return _CommandAssignment(name, operator, mode, True, text, whole=True)
-    return _CommandAssignment(name, operator, mode, False, text, "0" if subscript is None else subscript)
+        return _CommandAssignment(name, operator, mode, True, text, whole=True, oversized=oversized, spent=spent)
+    return _CommandAssignment(
+        name, operator, mode, False, text, "0" if subscript is None else subscript,
+        oversized=oversized, spent=spent,
+    )
+
+
+def _oversized_array(
+    assignment: _CommandAssignment,
+    line_number: int,
+    content: str,
+    *,
+    filename: str | None,
+    sign: str,
+    changed: bool,
+) -> ParsedArray:
+    """Return an array of no name and no values that only carries a word of a command cut short by a limit.
+
+    The word is read as written, and might assign an array once expanded: the
+    array only reports it (``ParsedArray.oversized``). Its name, which no array
+    name can match, tells one word from another, so that a new one is a change.
+    """
+    value = ArrayValue("", assignment.text, 0, line_number, content, filename, sign)
+    return ParsedArray(
+        name="{" + assignment.text,
+        operator="+=",
+        filename=filename,
+        line_number=line_number,
+        line_content=content,
+        values=(),
+        sign=sign,
+        changed=changed,
+        end_line_number=line_number,
+        oversized=None if assignment.spent else value,
+        spent=value if assignment.spent else None,
+        spent_words=int(assignment.spent),
+    )
+
+
+def _expanded_word(word: str, budget: ExpansionBudget) -> list[tuple[str, bool, bool]]:
+    """Return the words an argument of ``declare`` and its kin comes to: quotes removed, braces expanded.
+
+    Bash expands the braces of such an argument as of any command's, so
+    ``declare a={x,y}`` is two arguments. Each comes with whether a limit
+    of ``expand_braces`` cut its expansion short, and whether that was the
+    budget of the whole text (``Expansion.spent``).
+    """
+    unquoted = unquote_word(word)
+    expansion = expand_braces(unquoted, budget)
+    if expansion is None:
+        return [(unquoted.text, False, False)]
+    return [(text, expansion.oversized, expansion.spent) for text in expansion.words]
 
 
 def _assignment_word(content: str, index: int) -> tuple[str, str | None, str, int] | None:
@@ -890,13 +1180,15 @@ def _assignment_word(content: str, index: int) -> tuple[str, str | None, str, in
 def _word_end(content: str, index: int) -> tuple[int, str]:
     """Return where the word starting at ``index`` ends, and the quote the end of the line leaves open."""
     length = len(content)
+    dollars = 0  # the unescaped ``$`` right before ``index``: ``$'`` is a quote after an even number of them
     while index < length:
         char = content[index]
+        run, dollars = dollars, 0
         if char in _COMMAND_BLANKS or char in _COMMAND_OPERATORS or char in "<>":
             return index, ""
         if char == "\\":
             index += 2
-        elif char in {"'", '"', "`"} or (char == "$" and content.startswith("'", index + 1)):
+        elif char in {"'", '"', "`"} or (char == "$" and not run % 2 and content.startswith("'", index + 1)):
             quote = content[index + 1] if char == "$" else char
             # Only a plain single quote takes a backslash literally.
             index = _quote_end(content, index + 1 + (char == "$"), quote, escapes=char != "'")
@@ -905,6 +1197,7 @@ def _word_end(content: str, index: int) -> tuple[int, str]:
         elif char == "$" and content.startswith(("(", "{"), index + 1):
             index = _group_end(content, index + 1)
         else:
+            dollars = run + 1 if char == "$" else 0
             index += 1
     return length, ""
 
@@ -924,13 +1217,16 @@ def _group_end(content: str, index: int) -> int:
     opening = content[index]
     closing = ")" if opening == "(" else "}"
     depth = 0
+    dollars = 0  # the unescaped ``$`` right before ``index``: ``$'`` is a quote after an even number of them
     while index < len(content):
         char = content[index]
+        run, dollars = dollars, 0
         if char == "\\":
             index += 2
             continue
-        if char in {"'", '"', "`"}:
-            index = _quote_end(content, index + 1, char, escapes=char != "'")
+        if char in {"'", '"', "`"} or (char == "$" and not run % 2 and content.startswith("'", index + 1)):
+            ansi = char == "$"
+            index = _quote_end(content, index + 1 + ansi, "'" if ansi else char, escapes=ansi or char != "'")
             if index < 0:
                 return len(content)
             continue
@@ -940,40 +1236,15 @@ def _group_end(content: str, index: int) -> int:
             depth -= 1
             if not depth:
                 return index + 1
+        elif char == "$":
+            dollars = run + 1
         index += 1
     return len(content)
 
 
 def _remove_quotes(word: str) -> str:
-    """Remove the quotes and backslashes of a word as Bash's quote removal does."""
-    chars: list[str] = []
-    quote: str | None = None
-    index = 0
-    while index < len(word):
-        char = word[index]
-        index += 1
-        if quote == "'":
-            if char == "'":
-                quote = None
-            else:
-                chars.append(char)
-        elif quote == '"':
-            if char == '"':
-                quote = None
-            elif char == "\\" and index < len(word) and word[index] in _DOUBLE_QUOTE_ESCAPES:
-                chars.append(word[index])
-                index += 1
-            else:
-                chars.append(char)
-        elif char == "\\":
-            if index < len(word):
-                chars.append(word[index])
-                index += 1
-        elif char in {"'", '"'}:
-            quote = char
-        else:
-            chars.append(char)
-    return "".join(chars)
+    """Remove the quotes and backslashes of a word as Bash's quote removal does (``$'...'`` is decoded)."""
+    return unquote_word(word).text
 
 
 def _element_array(
@@ -1005,6 +1276,9 @@ def _element_array(
         changed=changed,
         end_line_number=line_number,
         elements=(element,),
+        oversized=value if assignment.oversized and not assignment.spent else None,
+        spent=value if assignment.spent else None,
+        spent_words=int(assignment.spent),
     )
 
 
@@ -1188,17 +1462,20 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
     is the state ``content`` itself starts in.
 
     A backslash protects the next character outside quotes and inside double
-    quotes, but is literal inside single quotes, so ``'x\\'`` is closed. Quotes
-    left open continue on the next line. An unquoted ``#`` opens a comment only
+    quotes, but is literal inside single quotes, so ``'x\\'`` is closed. Inside
+    ``$'...'`` a backslash protects the next character too, so ``$'x\\''`` is
+    still open; ``$"..."`` is a double-quoted string. Quotes left open continue
+    on the next line. An unquoted ``#`` opens a comment only
     at the start of a word: ``foo#bar``, ``$#`` and ``${#a[@]}`` stay words. A
     trailing backslash joins the next line to the current word, so a ``#``
     there does not open a comment. A ``[`` at the start of a word opens a
     subscript up to the matching ``]``, inside which ``)``, blanks, ``#`` and
     newlines are ordinary characters.
     """
-    quote, word_start, depth = state
+    quote, word_start, depth, after_dollar = state
     escape = False
     for index, char in enumerate(content):
+        dollar, after_dollar = after_dollar, False
         if escape:
             escape = False
             word_start = False
@@ -1209,15 +1486,19 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
             continue
         if char == "\\":
             if quote is None and index == len(content) - 1:
-                return None, LineState(None, word_start, depth)
+                return None, LineState(None, word_start, depth, dollar)
             escape = True
             continue
         if quote == '"':
             if char == '"':
                 quote = None
             continue
+        if quote == "$'":
+            if char == "'":
+                quote = None
+            continue
         if char in {"'", '"'}:
-            quote = char
+            quote = "$'" if char == "'" and dollar else char
             word_start = False
             continue
         if depth:
@@ -1225,6 +1506,7 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
                 depth += 1
             elif char == "]":
                 depth -= 1
+            after_dollar = char == "$" and not dollar
             continue
         if char == "[" and word_start:
             depth = 1
@@ -1238,5 +1520,6 @@ def scan_array_line(content: str, *, state: LineState = LINE_START) -> tuple[int
         if char == "#" and word_start:
             return None, LINE_START
         word_start = False
+        after_dollar = char == "$" and not dollar
     # The newline ends the word unless it is quoted or inside a subscript.
     return None, LineState(quote, quote is None and not depth, depth)
