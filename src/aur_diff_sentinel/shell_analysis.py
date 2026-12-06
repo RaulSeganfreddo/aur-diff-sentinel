@@ -9,6 +9,29 @@ ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 EXEC_VALUE_RE = re.compile(r"^\s*Exec\s*=\s*(.*)$", re.IGNORECASE)
 SHELL_INTERPRETERS = {"sh", "bash", "dash", "zsh"}
 
+# Words after which a shell command still sits in command position.
+RESERVED_PREFIX_WORDS = ("if", "then", "elif", "else", "do", "while", "until", "time", "!")
+_CLOSER_WORDS = {"}", ")", "fi", "done", "esac"}
+_FUNCTION_NAME = r"[A-Za-z_][\w.:+@-]*"
+_FUNCTION_NAME_RE = re.compile(_FUNCTION_NAME)
+_FUNCTION_HEADER_WORD_RE = re.compile(rf"{_FUNCTION_NAME}\(\)(\{{)?")
+
+_RESERVED_ALTERNATION = "|".join(
+    r"time(?:\s+-p)?" if word == "time" else re.escape(word) for word in RESERVED_PREFIX_WORDS
+)
+
+# Regex fragment for rules that still match raw text: a command start (line
+# start or ``;``/``&``/``|``), then optionally a one-line function header and any
+# chain of reserved words, ``(`` and ``{`` that keep the next word in command
+# position. Everything after the first anchor counts only because it follows a
+# command start, so ``depends=(sudo git)`` and ``then sudo`` inside a quoted
+# description stay silent.
+COMMAND_START = (
+    r"(?:^\s*|[;&|]\s*)"
+    rf"(?:(?:function\s+{_FUNCTION_NAME}(?:\s*\(\s*\))?|{_FUNCTION_NAME}\s*\(\s*\))\s*\{{\s+)?"
+    r"(?:(?:" + _RESERVED_ALTERNATION + r")\s+|\(\s*|\{\s+)*"
+)
+
 
 def shell_commands(content: str, *, depth: int = 0) -> list[list[str]]:
     if depth > 2:
@@ -191,15 +214,20 @@ def _append_part(
 def command_prefix_length(tokens: list[str]) -> int:
     """Return how many leading ``tokens`` make up a shell/privilege prefix.
 
-    Mirrors :func:`_strip_command_prefix`'s notion of a prefix (variable
-    assignments, ``env``, ``command``, ``sudo``/``doas`` and their options),
-    letting a caller locate where that prefix ends in the raw source text
-    ``tokens`` was derived from.
+    Mirrors :func:`_strip_command_prefix`'s notion of a prefix (reserved words,
+    group openers, a function header, variable assignments, ``env``,
+    ``command``, ``sudo``/``doas`` and their options), letting a caller locate
+    where that prefix ends in the raw source text ``tokens`` was derived from.
+    Only whole words count: a ``(`` glued to the first word is rewritten in
+    place and leaves the length unchanged.
     """
     return len(tokens) - len(_strip_command_prefix(tokens))
 
 
 def _strip_command_prefix(tokens: list[str]) -> list[str]:
+    tokens = _strip_control_prefix(tokens)
+    if all(token in _CLOSER_WORDS for token in tokens):
+        return []
     index = 0
     while index < len(tokens) and ASSIGNMENT_RE.match(tokens[index]):
         index += 1
@@ -216,6 +244,55 @@ def _strip_command_prefix(tokens: list[str]) -> list[str]:
             continue
         break
     return tokens[index:]
+
+
+def _strip_control_prefix(tokens: list[str]) -> list[str]:
+    """Drop reserved words, group openers and a one-line function header.
+
+    ``if``, ``then``, ``do``, ``!``, ``time [-p]``, a standalone ``{`` or ``(``,
+    a ``(`` glued to the first word (the token is rewritten in place, so the
+    token count only changes when a whole word is dropped) and a function header
+    (``name() {``, ``name(){``, ``name () {``, ``function name [()] {``) leave
+    the next word in command position. Only leading words count: ``make time``
+    keeps ``make`` as the command.
+    """
+    tokens = list(tokens)  # one copy: a glued "(" is rewritten in place
+    index = 0
+    while index < len(tokens):
+        head = tokens[index]
+        if head in RESERVED_PREFIX_WORDS:
+            index += 2 if head == "time" and tokens[index + 1 : index + 2] == ["-p"] else 1
+        elif head in {"{", "("}:
+            index += 1
+        elif head.startswith("(") and not head.startswith("(("):
+            tokens[index] = head[1:]
+        elif length := _function_header_length(tokens[index : index + 4]):
+            index += length
+        else:
+            break
+    return tokens[index:]
+
+
+def _function_header_length(tokens: list[str]) -> int:
+    """Return how many leading ``tokens`` (at most four are read) form a function header."""
+    start = 1 if tokens[0] == "function" else 0
+    rest = tokens[start:]
+    if not rest:
+        return 0
+    head = rest[0]
+    if (match := _FUNCTION_HEADER_WORD_RE.fullmatch(head)) is not None:
+        if match.group(1):
+            return start + 1
+        return start + 2 if rest[1:2] == ["{"] else 0
+    if _FUNCTION_NAME_RE.fullmatch(head) is None:
+        return 0
+    if rest[1:3] == ["()", "{"]:
+        return start + 3
+    if rest[1:2] == ["(){"]:
+        return start + 2
+    if start and rest[1:2] == ["{"]:
+        return start + 2
+    return 0
 
 
 def _strip_env_prefix(tokens: list[str], index: int) -> int:

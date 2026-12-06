@@ -10,6 +10,7 @@ from aur_diff_sentinel.command_analysis import (
 from aur_diff_sentinel.indirect_arrays import array_assigned_indirectly
 from aur_diff_sentinel.models import Rule, Severity, SourceLine
 from aur_diff_sentinel.shell_analysis import (
+    COMMAND_START,
     SHELL_INTERPRETERS,
     command_name,
     command_prefix_length,
@@ -242,7 +243,7 @@ RULES: list[Rule] = [
     Rule.regex(
         id="eval-used",
         severity=Severity.HIGH,
-        pattern=r"(^\s*|[;&|]\s*)eval(\s|$)",
+        pattern=COMMAND_START + r"eval(\s|$)",
         message="Use of eval detected",
         hint="eval executes generated shell code and should be reviewed carefully.",
     ),
@@ -263,7 +264,7 @@ RULES: list[Rule] = [
     Rule.regex(
         id="privilege-command",
         severity=Severity.HIGH,
-        pattern=r"(^\s*|[;&|]\s*)(sudo|doas|su\s+-|systemctl\s+(enable|start)|useradd|groupadd|passwd|crontab)(\s|$)",
+        pattern=COMMAND_START + r"(sudo|doas|su\s+-|systemctl\s+(enable|start)|useradd|groupadd|passwd|crontab)(\s|$)",
         message="Command may modify users, services, or the live system",
         hint="PKGBUILDs should normally stage files under $pkgdir, not modify the live system.",
     ),
@@ -284,7 +285,7 @@ RULES: list[Rule] = [
     Rule.regex(
         id="shell-c",
         severity=Severity.MEDIUM,
-        pattern=r"(^\s*|[;&|]\s*)((/usr/bin/|/bin/)?(ba)?sh)\s+-c(\s|$)",
+        pattern=COMMAND_START + r"((/usr/bin/|/bin/)?(ba)?sh)\s+-c(\s|$)",
         message="Dynamic shell execution detected",
         hint="sh -c and bash -c can hide complex generated command execution.",
     ),
