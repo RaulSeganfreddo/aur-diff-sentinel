@@ -72,6 +72,15 @@ analysis. Manual review is still required.
   the text alone cannot rule out. Changed URLs are paired by position, so
   removing one entry can report a domain change between unrelated entries, even
   to a host the array already used.
+- The same pairing by position applies to `.SRCINFO` source lines, so an entry
+  inserted before an updated one can be reported as a domain change.
+- A URL added to both files is reported once, unless its `PKGBUILD` value has a
+  path segment made only of variables (`/${pkgname}/`, `/$pkgver/`), a variable
+  in the host or a variable in a forge's owner: `.SRCINFO` then reports it too,
+  because the `PKGBUILD` finding does not show where the URL points.
+- A `.SRCINFO` domain or owner change is dropped when the `PKGBUILD` reports one
+  between the same two hosts (on forges, the same two owners), even for another
+  repository or file.
 - `updates` also compares each array's effective value over the whole file (the
   last `=` plus the `+=` after it), so removing or reordering an override is
   reported even when the array lines are unchanged. Assignments count in file
