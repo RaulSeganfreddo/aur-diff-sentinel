@@ -15,8 +15,8 @@ from aur_diff_sentinel.shell_analysis import (
     command_name,
     command_prefix_length,
     command_substitution_spans,
+    pipeline_feeds,
     shell_commands,
-    shell_pipelines,
     shell_segments,
     tokens_from_shell_segment,
 )
@@ -69,14 +69,11 @@ def _decoded_pipe_shell(line: SourceLine) -> bool:
 
 
 def _pipeline_match(line: SourceLine, producer) -> bool:
-    for pipeline in shell_pipelines(line.content):
-        for index, tokens in enumerate(pipeline[:-1]):
-            if producer(tokens) and any(
-                command_name(command[0]) in SHELL_INTERPRETERS
-                for command in pipeline[index + 1 :]
-            ):
-                return True
-    return False
+    return pipeline_feeds(line.content, producer, _is_shell_command)
+
+
+def _is_shell_command(tokens: list[str]) -> bool:
+    return command_name(tokens[0]) in SHELL_INTERPRETERS
 
 
 _SUBSTITUTION_TARGET_PREFIX_RE = re.compile(
@@ -104,6 +101,40 @@ def _strip_raw_command_prefix(segment_prefix: str, *, word_count: int) -> str:
     return remainder
 
 
+def _here_string_word_starts(segment: str) -> set[int]:
+    """Return where the word of each unquoted ``<<<`` here-string starts in ``segment``.
+
+    A double quote that opens the word is skipped, so ``bash <<< "$(curl ...)"``
+    and ``bash <<< $(curl ...)`` both start at the substitution. A substitution
+    that only begins part of the word (``"x $(curl ...)"``) or that sits in
+    quoted text (``echo "<<< $(curl ...)"``) does not start a here-string word.
+    The scan is linear and runs once per segment.
+    """
+    starts: set[int] = set()
+    quote: str | None = None
+    escape = False
+    index = 0
+    while index < len(segment):
+        char = segment[index]
+        if escape:
+            escape = False
+        elif char == "\\" and quote != "'":
+            escape = True
+        elif quote is not None:
+            if char == quote:
+                quote = None
+        elif char in {"'", '"'}:
+            quote = char
+        elif segment.startswith("<<<", index):
+            index += 3
+            while index < len(segment) and segment[index].isspace():
+                index += 1
+            starts.add(index + 1 if segment[index : index + 1] == '"' else index)
+            continue
+        index += 1
+    return starts
+
+
 def _substitution_executes(line: SourceLine, producer) -> bool:
     """Return whether a substitution's output is actually executed/interpreted.
 
@@ -118,10 +149,18 @@ def _substitution_executes(line: SourceLine, producer) -> bool:
     """
     for tokens, segment in shell_segments(line.content):
         command = command_name(tokens[0])
-        if command not in SUBSTITUTION_EXECUTORS:
+        # ``bash<<<"$(...)"`` glues the shell to its here-string in one word.
+        here_string_shell = command_name(tokens[0].partition("<<<")[0]) in SHELL_INTERPRETERS
+        if command not in SUBSTITUTION_EXECUTORS and not here_string_shell:
             continue
         prefix_length = command_prefix_length(tokens_from_shell_segment(segment))
+        here_string_starts = _here_string_word_starts(segment) if here_string_shell else set()
         for marker_start, _end, substitution in command_substitution_spans(segment):
+            if marker_start in here_string_starts:
+                if any(producer(inner) for inner in shell_commands(substitution)):
+                    return True
+            if command not in SUBSTITUTION_EXECUTORS:
+                continue
             target_prefix = _strip_raw_command_prefix(
                 segment[:marker_start], word_count=prefix_length
             )

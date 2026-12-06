@@ -3,6 +3,9 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import NamedTuple
 
 
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
@@ -70,24 +73,89 @@ def shell_segments(content: str) -> list[tuple[list[str], str]]:
     return segments
 
 
-def shell_pipelines(content: str, *, depth: int = 0) -> list[list[list[str]]]:
+CommandPredicate = Callable[[list[str]], bool]
+
+
+@dataclass
+class _GroupFrame:
+    kind: str  # "group" for ( ... ), "brace" for { ...; }, "other" for $( ), <( ), arrays
+    saved_pending: bool
+    has_producer: bool = False
+
+
+def pipeline_feeds(
+    content: str,
+    producer: CommandPredicate,
+    consumer: CommandPredicate,
+    *,
+    depth: int = 0,
+) -> bool:
+    """Return whether a ``producer`` command feeds a later ``consumer`` through a pipe.
+
+    A pipeline is a chain of stages joined by ``|`` or ``|&``. A stage is one
+    command or a whole group, ``{ a; b; }`` or ``( a && b )``: every command of
+    a group counts as a producer of that stage. A producer in an earlier stage
+    matches a consumer in any later stage. ``-c`` payloads and ``$( )`` / ``<( )``
+    payloads are also searched as pipelines of their own, with the same depth
+    limit as :func:`shell_commands`. Groups are tracked with an explicit stack,
+    so nesting depth costs memory, never recursion, and the work stays linear.
+    Only groups change the reading of a stage: a substitution or a stray paren
+    never hides the words that follow it, and a group that is never closed
+    simply leaves the flat, part-by-part reading.
+    """
     if depth > 2:
-        return []
+        return False
     content = strip_unquoted_comment(_exec_value(content))
-    pipelines: list[list[list[str]]] = []
-    for segments in _split_shell_pipelines(content):
-        commands = [
-            tokens
-            for segment in segments
-            if (tokens := _strip_command_prefix(tokens_from_shell_segment(segment)))
-        ]
-        if commands:
-            pipelines.append(commands)
-        for tokens in commands:
+    pending = False  # an earlier stage of the current pipeline contains a producer
+    frames: list[_GroupFrame] = []
+    for part in _scan_shell_parts(content):
+        events = part.events
+        # Openers sit before the command they enclose; substitutions and closers after it.
+        for event in events:
+            if event in "G{":
+                frames.append(_GroupFrame("group" if event == "G" else "brace", pending))
+        after = events.translate({ord("G"): None, ord("{"): None})
+        tokens = _strip_command_prefix(tokens_from_shell_segment(part.segment))
+        is_producer = False
+        if tokens and ")" in after and frames and frames[-1].kind == "group":
+            # ``(curl x | bash)``, ``(echo x | base64 -d) | sh``: the ``)`` that closes
+            # the group is glued to the last word of the part.
+            tokens[0] = _without_closing_parens(tokens[0])
+            tokens[-1] = _without_closing_parens(tokens[-1])
+            tokens = [token for token in tokens if token]
+        if tokens:
+            if pending and consumer(tokens):
+                return True
+            is_producer = producer(tokens)
             payload = _shell_c_payload(tokens)
-            if payload is not None:
-                pipelines.extend(shell_pipelines(payload, depth=depth + 1))
-    return pipelines
+            if payload is not None and pipeline_feeds(
+                payload, producer, consumer, depth=depth + 1
+            ):
+                return True
+            if is_producer and frames:
+                frames[-1].has_producer = True
+        piped = part.operator in _PIPE_OPERATORS
+        pending = (pending or is_producer) if piped else False
+        closed: _GroupFrame | None = None  # the last group that this part closed
+        for event in after:
+            if event == "O":
+                frames.append(_GroupFrame("other", pending))
+            elif (event == ")" and frames and frames[-1].kind != "brace") or (
+                event == "}" and frames and frames[-1].kind == "brace"
+            ):
+                frame = frames.pop()
+                if frame.kind == "other":
+                    continue
+                if frames:
+                    frames[-1].has_producer = frames[-1].has_producer or frame.has_producer
+                closed = frame
+        if closed is not None and piped:
+            # The group is one stage of the pipeline that this part's pipe continues.
+            pending = closed.saved_pending or closed.has_producer
+    for substitution in command_substitutions(content):
+        if pipeline_feeds(substitution, producer, consumer, depth=depth + 1):
+            return True
+    return False
 
 
 # A '#' starts a comment only at the start of a word. ')' is deliberately not
@@ -141,25 +209,29 @@ def _exec_value(content: str) -> str:
     return match.group(1) if (match := EXEC_VALUE_RE.match(content)) else content
 
 
-def _split_shell_pipelines(content: str) -> list[list[str]]:
-    pipelines: list[list[str]] = []
-    current: list[str] = []
-    for segment, operator in _split_shell_parts(content):
-        current.append(segment)
-        if operator != "|":
-            pipelines.append(current)
-            current = []
-    if current:
-        pipelines.append(current)
-    return pipelines
+_PIPE_OPERATORS = {"|", "|&"}
+
+
+class _ShellPart(NamedTuple):
+    segment: str
+    operator: str | None
+    # Unquoted group markers in order: "G" group ``(``, "O" other ``(`` (``$(``,
+    # ``<(``, arrays), ")" a closing paren, "{" and "}" standalone braces.
+    events: str
 
 
 def _split_shell_parts(content: str) -> list[tuple[str, str | None]]:
-    parts: list[tuple[str, str | None]] = []
+    return [(part.segment, part.operator) for part in _scan_shell_parts(content)]
+
+
+def _scan_shell_parts(content: str) -> list[_ShellPart]:
+    parts: list[_ShellPart] = []
     current: list[str] = []
+    events: list[str] = []
     quote: str | None = None
     escape = False
     index = 0
+    last_paren = (-2, "O")  # (index, kind) of the previous unquoted "("
 
     while index < len(content):
         char = content[index]
@@ -185,30 +257,67 @@ def _split_shell_parts(content: str) -> list[tuple[str, str | None]]:
             index += 1
             continue
         if content.startswith("&&", index) or content.startswith("||", index):
-            _append_part(parts, current, content[index : index + 2])
-            current = []
+            _append_part(parts, current, events, content[index : index + 2])
+            current, events = [], []
+            index += 2
+            continue
+        if content.startswith("|&", index):
+            _append_part(parts, current, events, "|&")
+            current, events = [], []
             index += 2
             continue
         if char in {";", "|"}:
-            _append_part(parts, current, char)
-            current = []
+            _append_part(parts, current, events, char)
+            current, events = [], []
             index += 1
             continue
+        previous = content[index - 1] if index else ""
+        following = content[index + 1] if index + 1 < len(content) else ""
+        if char == "(":
+            if previous == "" or previous.isspace() or previous in ";&|{":
+                kind = "O" if _next_non_space(content, index + 1) == ")" else "G"
+            elif previous == "(" and last_paren[0] == index - 1:
+                kind = last_paren[1]
+            else:
+                kind = "O"
+            last_paren = (index, kind)
+            events.append(kind)
+        elif char == ")":
+            events.append(")")
+        elif char == "{" and (previous == "" or previous.isspace() or previous in ";&|(") and (
+            following == "" or following.isspace()
+        ):
+            events.append("{")
+        elif char == "}" and (previous == "" or previous.isspace() or previous in ";&|)") and (
+            following == "" or following.isspace() or following in ";&|)"
+        ):
+            events.append("}")
         current.append(char)
         index += 1
 
-    _append_part(parts, current, None)
+    _append_part(parts, current, events, None)
     return parts
 
 
+def _without_closing_parens(token: str) -> str:
+    return token if "(" in token else token.rstrip(")")
+
+
+def _next_non_space(content: str, index: int) -> str:
+    while index < len(content) and content[index].isspace():
+        index += 1
+    return content[index] if index < len(content) else ""
+
+
 def _append_part(
-    parts: list[tuple[str, str | None]],
+    parts: list[_ShellPart],
     chars: list[str],
+    events: list[str],
     operator: str | None,
 ) -> None:
     segment = "".join(chars).strip()
     if segment:
-        parts.append((segment, operator))
+        parts.append(_ShellPart(segment, operator, "".join(events)))
 
 
 def command_prefix_length(tokens: list[str]) -> int:
@@ -265,7 +374,8 @@ def _strip_control_prefix(tokens: list[str]) -> list[str]:
         elif head in {"{", "("}:
             index += 1
         elif head.startswith("(") and not head.startswith("(("):
-            tokens[index] = head[1:]
+            # ``(curl)`` is a group of one word: drop the glued closer with the opener.
+            tokens[index] = head[1:].rstrip(")") if "(" not in head[1:] else head[1:]
         elif length := _function_header_length(tokens[index : index + 4]):
             index += length
         else:

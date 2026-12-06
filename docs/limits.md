@@ -11,8 +11,13 @@ analysis. Manual review is still required.
   it can produce false positives and miss subtle or obfuscated behavior.
 - Source, checksum, and dependency comparisons support limited metadata syntax.
 - Some shell constructs can be missed: a diff that changes only one line of a
-  multi-line (`\`) command, here-documents, and pipelines nested in a
-  substitution such as `x=$(curl … | bash)`.
+  multi-line (`\`) command and here-documents.
+- Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups,
+  `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell. A group
+  that is not closed on the same line keeps the line-by-line reading, payloads
+  nested more than two levels deep are not followed, a here-string word that only
+  contains a download (`"x $(curl …)"`) is not read as a script, and a program
+  other than `sh`, `bash`, `dash` or `zsh` reading a pipe is not treated as a shell.
 - In `--diff` mode, function context comes only from the lines inside each hunk;
   `updates` uses the full candidate file.
 - In `--diff` mode, a value inside a long multi-line array whose opening line is

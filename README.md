@@ -194,9 +194,8 @@ analysis. Manual review is still required.
 
 - The scanner uses regexes and lightweight context, not a full Bash parser;
   it can produce false positives and miss subtle or obfuscated behavior.
-- Some shell constructs can be missed, such as here-documents, a diff that changes
-  only one line of a multi-line (`\`) command, and pipelines nested in a
-  substitution like `x=$(curl … | bash)`.
+- Some shell constructs can be missed, such as here-documents and a diff that changes
+  only one line of a multi-line (`\`) command.
 - Code that only exists when the script runs (`eval`, `$(…)`, names or commands
   built at runtime) is not read. Some assignments to source, checksum and
   dependency arrays made that way are reported for manual review instead.
