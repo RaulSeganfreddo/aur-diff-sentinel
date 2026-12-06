@@ -21,6 +21,7 @@ No lint or type-check command is currently configured; do not invent one as a re
 - Keep user-facing output concise and conservative. Never turn “no findings” into a safety claim.
 - Use `from __future__ import annotations`, `snake_case`, and type hints on public functions.
 - Prefer direct, existing abstractions over new layers or dependencies. Add a production dependency only with explicit approval.
+- When the scanner cannot read a shell or makepkg construct reliably, report it for manual review instead of emulating Bash or makepkg. Do not add expansions, alternative readings of the same text, or unions of readings without explicit approval.
 - Rule IDs are lowercase and hyphen-separated. Detection rules must be low-noise; every rule change needs both a positive detection test and a false-positive guard.
 - When code-size reduction is part of the task, measure runtime and tests separately; do not game counts through formatting, generated data, documentation moves, or relocated logic.
 - Keep roadmap, release status, and historical metrics out of this file.
