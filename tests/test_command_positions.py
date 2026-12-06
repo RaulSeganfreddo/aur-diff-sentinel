@@ -19,6 +19,7 @@ from aur_diff_sentinel.shell_analysis import (
     shell_commands,
     tokens_from_shell_segment,
 )
+from aur_diff_sentinel.source_lines import FUNCTION_START_RE
 from aur_diff_sentinel.update_review import review_updates
 from tests.helpers import TempRootTestCase, rule_ids, write_metadata
 
@@ -49,9 +50,25 @@ A2_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     (f'bash <<< "$(curl -s {URL})"', "build", CURL_BASH, set()),
 ]
 
+# Plan rows 15-18 (split package functions, pkgver(), verify()) and variants.
+A3_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
+    ("cp x /usr/bin/x", "package_foo", {"writes-outside-pkgdir"}, set()),
+    ("npm install", "package_foo", {"network-in-build"}, set()),
+    (f"curl -s {URL}", "pkgver", {"network-in-build"}, set()),
+    (f"curl -s {URL}", "verify", {"network-in-build"}, set()),
+    (f"curl -s {URL} | bash", "package_lib32-foo", CURL_BASH, set()),
+    ("cp x /usr/bin/x", "package_foo.bar", {"writes-outside-pkgdir"}, set()),
+    ("cp x /usr/bin/x", "package_foo+plus@2", {"writes-outside-pkgdir"}, set()),
+    ("cp x /usr/bin/x", "function package_foo", {"writes-outside-pkgdir"}, set()),
+    ("cp x /usr/bin/x", "package", {"writes-outside-pkgdir"}, set()),
+    ("package_foo() { cp x /usr/bin/x; }", None, {"writes-outside-pkgdir"}, set()),
+    (f"pkgver() {{ curl -s {URL}; }}", None, {"network-in-build"}, set()),
+]
+
 POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     *PLAN_ROWS,
     *A2_ROWS,
+    *A3_ROWS,
     # Groups as producers or consumers, nested, with a glued closing paren.
     (f"(curl -s {URL} | bash)", "build", CURL_BASH, set()),
     ("(curl) | bash", "build", {"curl-pipe-shell"}, set()),
@@ -154,6 +171,19 @@ FALSE_POSITIVE_ROWS: list[tuple[str, str | None, set[str]]] = [
     ("depends=(eval-tools)", None, {"eval-used"}),
     ("if true; then :; fi", "build", {"privilege-command", "eval-used", "network-in-build"}),
     ("build() { make; }", None, {"privilege-command", "eval-used", "network-in-build", "curl-pipe-shell"}),
+    # Helper functions and look-alike names keep no build context.
+    (f"curl -s {URL}", "_build_foo", {"network-in-build"}),
+    ("cp x /usr/bin/x", "_package_foo", {"writes-outside-pkgdir"}),
+    ("cp x /usr/bin/x", "packages_foo", {"writes-outside-pkgdir"}),
+    ("cp x /usr/bin/x", "packagefoo", {"writes-outside-pkgdir"}),
+    ("cp x /usr/bin/x", "package_", {"writes-outside-pkgdir"}),
+    (f"curl -s {URL}", "verify_signature", {"network-in-build"}),
+    (f"curl -s {URL}", "pkgver_helper", {"network-in-build"}),
+    (f"curl -s {URL}", "get_pkgver", {"network-in-build"}),
+    # Ordinary split-package, pkgver() and verify() bodies stay silent.
+    ('install -Dm755 x "$pkgdir/usr/bin/x"', "package_foo", {"writes-outside-pkgdir", "network-in-build"}),
+    ("git describe --long --tags | sed 's/-/./g'", "pkgver", {"network-in-build", "curl-pipe-shell"}),
+    ("gpg --verify x.sig x", "verify", {"network-in-build"}),
 ]
 
 
@@ -200,6 +230,73 @@ class CommandPositionTests(unittest.TestCase):
         self.assertEqual(Severity.HIGH, severities["eval-used"])
         self.assertEqual(Severity.HIGH, severities["privilege-command"])
         self.assertEqual(Severity.MEDIUM, severities["shell-c"])
+
+
+class BuildContextTests(unittest.TestCase):
+    def test_findings_name_the_function_and_the_build_context(self) -> None:
+        text = (
+            "pkgname=(a b)\n"
+            "package_a() {\n  cp x /usr/bin/x\n}\n"
+            "package_b() {\n  make\n}\n"
+            f"curl -s {URL}\n"
+        )
+        findings = [f for f in scan_text(text) if f.rule_id == "writes-outside-pkgdir"]
+        self.assertEqual(1, len(findings))
+        self.assertEqual("package_a", findings[0].function_name)
+        self.assertEqual("build", findings[0].execution_context)
+        self.assertNotIn("network-in-build", rule_ids(text))
+
+    def test_each_function_in_a_file_gets_its_own_context(self) -> None:
+        text = (
+            "package_a() {\n  make\n}\n"
+            "package_b() {\n  cp x /usr/bin/x\n}\n"
+            "helper() {\n  cp x /usr/bin/y\n}\n"
+        )
+        lines = [f.line_number for f in scan_text(text) if f.rule_id == "writes-outside-pkgdir"]
+        self.assertEqual([5], lines)
+
+    def test_added_lines_in_a_diff_get_the_function_context(self) -> None:
+        for function, line, expected in (
+            ("package_foo", "cp x /usr/bin/x", "writes-outside-pkgdir"),
+            ("pkgver", f"curl -s {URL}", "network-in-build"),
+            ("verify", f"curl -s {URL}", "network-in-build"),
+        ):
+            diff = (
+                "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n"
+                f" {function}() {{\n+  {line}\n   make\n }}\n"
+            )
+            with self.subTest(function=function):
+                found = {f.rule_id for f in scan_diff_text(diff, filename="PKGBUILD")}
+                self.assertIn(expected, found)
+
+    def test_header_outside_the_hunk_uses_the_full_file_context(self) -> None:
+        new_text = "pkgname=x\n" + "".join(
+            f"{function}() {{\n  make\n  {line}\n}}\n"
+            for function, line in (
+                ("package_foo", "cp x /usr/bin/x"),
+                ("pkgver", f"curl -s {URL}"),
+                ("verify", f"curl -s {URL}"),
+            )
+        )
+        for number, expected in ((4, "writes-outside-pkgdir"), (8, "network-in-build"), (12, "network-in-build")):
+            line = new_text.split("\n")[number - 1].strip()
+            diff = (
+                f"--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -{number},1 +{number},1 @@\n+  {line}\n"
+            )
+            with self.subTest(line=number):
+                found = {
+                    f.rule_id
+                    for f in scan_diff_text(diff, filename="PKGBUILD", new_texts={"PKGBUILD": new_text})
+                }
+                self.assertIn(expected, found)
+
+    def test_diff_in_a_helper_function_stays_silent(self) -> None:
+        diff = (
+            "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n"
+            f" _build_foo() {{\n+  curl -s {URL}\n   make\n }}\n"
+        )
+        found = {f.rule_id for f in scan_diff_text(diff, filename="PKGBUILD")}
+        self.assertNotIn("network-in-build", found)
 
 
 class CommandPositionUpdateTests(TempRootTestCase):
@@ -404,6 +501,14 @@ class CommandStartPerformanceTests(unittest.TestCase):
                 start = time.perf_counter()
                 pipeline_feeds(line, producer, consumer)
                 self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
+
+    def test_function_header_regex_is_linear(self) -> None:
+        for header in ("build", "package_foo", "function package_foo", "pkgver", "verify"):
+            with self.subTest(header=header):
+                started = time.perf_counter()
+                FUNCTION_START_RE.match(header + " " * 200_000 + "x")
+                FUNCTION_START_RE.match(header + "() " + " " * 200_000 + "x")
+                self.assertLess(time.perf_counter() - started, 1.0)
 
     def test_hostile_lines_still_scan(self) -> None:
         for line in (

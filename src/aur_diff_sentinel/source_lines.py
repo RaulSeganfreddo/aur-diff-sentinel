@@ -9,7 +9,8 @@ from aur_diff_sentinel.shell_analysis import strip_unquoted_comment
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 
-BUILD_FUNCTIONS = {"prepare", "build", "check", "package"}
+# makepkg runs these inside the build; ``package_<pkgname>`` covers split packages.
+BUILD_FUNCTIONS = {"prepare", "build", "check", "package", "pkgver", "verify"}
 SCRIPTLET_FUNCTIONS = {
     "pre_install",
     "post_install",
@@ -20,8 +21,9 @@ SCRIPTLET_FUNCTIONS = {
 }
 FUNCTION_START_RE = re.compile(
     r"^\s*(?:function\s+)?"
-    r"(prepare|build|check|package|pre_install|post_install|pre_upgrade|post_upgrade|pre_remove|post_remove)"
-    r"\s*(?:\(\s*\))?\s*\{"
+    r"(prepare|build|check|package(?:_[A-Za-z0-9@._+-]+)?|pkgver|verify"
+    r"|pre_install|post_install|pre_upgrade|post_upgrade|pre_remove|post_remove)"
+    r"\s*(?:\(\s*\)\s*)?\{"
 )
 
 
@@ -183,7 +185,9 @@ class FunctionContextTracker:
             )
         ):
             return "scriptlet"
-        if function_name in BUILD_FUNCTIONS:
+        if function_name in BUILD_FUNCTIONS or (
+            function_name is not None and function_name.startswith("package_")
+        ):
             return "build"
         return None
 
