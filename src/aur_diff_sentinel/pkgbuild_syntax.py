@@ -1590,6 +1590,7 @@ def parse_url(url: str) -> ParseResult:
 
 
 ALIAS_READINGS = ("outside", "last", "whole")
+_PLAIN_REFERENCE_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})")
 _ALIAS_READING: ContextVar[str] = ContextVar("alias_reading", default="first")
 
 
@@ -1620,21 +1621,37 @@ def alias_reading(reading: str) -> Iterator[None]:
 def alias_readings(sources: Iterable[str]) -> tuple[str, ...]:
     """Return the readings of ``ALIAS_READINGS`` that differ from the default one for some of ``sources``.
 
-    Only a source with a possible expansion (``$`` or a backquote) before its first ``::`` is read again: a
-    ``::`` with none of them before it is the separator. The splitter that finds the cut outside expansions
-    does not see quotes or ``case`` patterns inside an expansion, so its agreement with the first ``::``
-    does not rule the other readings out.
+    Only a source whose text before its first ``::`` may hold an expansion with something in it (``$(``,
+    ``${x:-…``, a backquote) is read again: with none, or with only plain references (``$name``, ``${name}``),
+    that ``::`` is the separator. The splitter that finds the cut outside expansions does not see quotes or
+    ``case`` patterns inside an expansion, so its agreement with the first ``::`` does not rule the other
+    readings out.
     """
     differing: dict[str, None] = {}
     for source in sources:
-        head = source.partition("::")[0]
-        if len(head) == len(source) or ("$" not in head and "`" not in head):
+        head, separator, default = source.partition("::")
+        if not separator or ("$" not in _PLAIN_REFERENCE_RE.sub("", head) and "`" not in head):
             continue
-        default = source.partition("::")[2]
         for reading in ALIAS_READINGS:
             if reading not in differing and _alias_read(source, reading) != default:
                 differing[reading] = None
     return tuple(differing)
+
+
+def source_readings(source: str) -> tuple[str, ...]:
+    """Return the default reading of ``source`` and the others that differ, as names for ``alias_reading()``."""
+    return ("first", *alias_readings((source,)))
+
+
+def is_vcs_in_every_reading(source: str | None) -> bool:
+    """Whether ``source`` is a VCS source however its alias is cut; used where a VCS source gets a lower severity."""
+    if source is None:
+        return False
+    for reading in source_readings(source):
+        with alias_reading(reading):
+            if not is_vcs_source(source):
+                return False
+    return True
 
 
 def _alias_read(source: str, reading: str) -> str:

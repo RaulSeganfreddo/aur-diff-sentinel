@@ -13,7 +13,7 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     collect_arrays_from_text,
     is_checksum_name,
     is_source_name,
-    is_vcs_source,
+    is_vcs_in_every_reading,
     merge_array_assignments,
     unresolved_subscript,
 )
@@ -217,7 +217,7 @@ def _checksum_skips(
             source = None
             if source_array is not None and checksum.index < len(source_array.values):
                 source = source_array.values[checksum.index].value
-            severity = Severity.MEDIUM if is_vcs_source(source) else Severity.HIGH
+            severity = Severity.MEDIUM if is_vcs_in_every_reading(source) else Severity.HIGH
             findings.append(
                 Finding(
                     rule_id="checksum-skip",

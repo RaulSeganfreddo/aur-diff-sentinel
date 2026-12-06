@@ -79,9 +79,9 @@ analysis. Manual review is still required.
   are united. A `::` that only an expansion produces at run time, or one written
   inside an expansion's default (`${_y:-c::}https://…`), is not followed, nor
   is a `::` that is none of those cuts when expansions with quotes or `case`
-  patterns stand on both sides of it, and
-  the check that matches a `SKIP` to its source, and the one that tells a VCS
-  source from another, still cut at the first `::`.
+  patterns stand on both sides of it. The check that matches a `SKIP` to its
+  source needs every reading to agree, and a `SKIP` gets the lower severity of a
+  VCS source only when every reading finds one.
 - The same pairing by position applies to `.SRCINFO` source lines, so an entry
   inserted before an updated one can be reported as a domain change.
 - A URL added to both files is reported once, unless its `PKGBUILD` value has a

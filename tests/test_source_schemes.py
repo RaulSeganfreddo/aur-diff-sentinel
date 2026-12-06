@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 from aur_diff_sentinel.models import Severity
 from aur_diff_sentinel.pkgbuild_syntax import alias_reading, parse_url
 from aur_diff_sentinel.source_checksum_diff import _template_segments
-from aur_diff_sentinel.scanner import scan_diff_text
+from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 
 from tests.test_srcinfo_sources import diff, findings_with
 
@@ -345,6 +345,51 @@ class AliasInExpansionTests(unittest.TestCase):
         new = "foo${x::https://evil.example/y}"
         found = self.found("https://old.example/a.tar.gz", new, "source-domain-changed")
         self.assertEqual(found, [(Severity.HIGH, new)])
+
+    def test_skip_inherited_by_another_host_behind_an_expansion_is_reported(self) -> None:
+        old = "https://good.example/${_n::1}/x.tar.gz"
+        new = "https://evil.example/${_n::1}/x.tar.gz"
+        text = diff(f'-source=("{old}")', f'+source=("{new}")', " sha256sums=('SKIP')")
+        skips = findings_with(scan_diff_text(text), "checksum-skip-added")
+        self.assertEqual([(f.severity, f.old_value, f.new_value) for f in skips], [(Severity.HIGH, None, "SKIP")])
+
+    def test_skip_of_an_unchanged_source_with_an_expansion_is_not_reported(self) -> None:
+        source = "https://good.example/${_n::1}/x.tar.gz"
+        text = diff(f' source=("{source}"', ' "https://other.example/y.tar.gz")', "-sha256sums=('abc' 'SKIP')", "+sha256sums=('abd' 'SKIP')")
+        self.assertEqual(findings_with(scan_diff_text(text), "checksum-skip-added"), [])
+        pinned = diff(f'-source=("{source}")', f'+source=("{source}" "https://o.example/y")', " sha256sums=('SKIP')")
+        self.assertEqual(findings_with(scan_diff_text(pinned), "checksum-skip-added"), [])
+
+    def test_skip_of_a_source_that_only_one_reading_calls_vcs_is_high(self) -> None:
+        source = "https://h.example/${_n::git+https://x.example/r.git}"
+        added = diff(f' source=("{source}")', "-sha256sums=('abc')", "+sha256sums=('SKIP')")
+        skip = findings_with(scan_diff_text(added), "checksum-skip-added")
+        self.assertEqual([f.severity for f in skip], [Severity.HIGH])
+        whole = scan_text(f'source=("{source}")\nsha256sums=(\'SKIP\')\n')
+        self.assertEqual([f.severity for f in findings_with(whole, "checksum-skip")], [Severity.HIGH])
+
+    def test_skip_of_a_vcs_source_keeps_its_severity_and_ignores_the_ref(self) -> None:
+        source = "git+https://github.com/alice/tool.git#tag=v1"
+        added = scan_diff_text(diff(f' source=("{source}")', "-sha256sums=('abc')", "+sha256sums=('SKIP')"))
+        self.assertEqual([f.severity for f in findings_with(added, "checksum-skip-added")], [Severity.MEDIUM])
+        moved = diff(f'-source=("{source}")', f'+source=("{source.replace("v1", "v2")}")', " sha256sums=('SKIP')")
+        self.assertEqual(findings_with(scan_diff_text(moved), "checksum-skip-added"), [])
+        whole = scan_text(f'source=("{source}")\nsha256sums=(\'SKIP\')\n')
+        self.assertEqual([f.severity for f in findings_with(whole, "checksum-skip")], [Severity.MEDIUM])
+
+    def test_a_variable_alias_in_front_of_a_vcs_source_changes_nothing(self) -> None:
+        source = "${pkgname}::git+https://github.com/alice/tool#tag=v1"
+        added = scan_diff_text(diff(f' source=("{source}")', "-sha256sums=('abc')", "+sha256sums=('SKIP')"))
+        self.assertEqual([f.severity for f in findings_with(added, "checksum-skip-added")], [Severity.MEDIUM])
+        for old, new in (
+            (source, source.replace("v1", "v2")),
+            ("$pkgname-1::https://a.example/x.tgz", "$pkgname-2::https://a.example/x.tgz"),
+        ):
+            with self.subTest(new=new):
+                moved = diff(f'-source=("{old}")', f'+source=("{new}")', " sha256sums=('SKIP')")
+                self.assertEqual(findings_with(scan_diff_text(moved), "checksum-skip-added"), [])
+        whole = scan_text(f'source=("{source}")\nsha256sums=(\'SKIP\')\n')
+        self.assertEqual([f.severity for f in findings_with(whole, "checksum-skip")], [Severity.MEDIUM])
 
     def test_expansions_a_hostile_value_pads_around_the_separator_do_not_hide_the_url(self) -> None:
         cases = {

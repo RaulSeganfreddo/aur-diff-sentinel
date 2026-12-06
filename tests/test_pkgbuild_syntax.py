@@ -14,8 +14,10 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     is_checksum_name,
     is_dependency_name,
     is_source_name,
+    is_vcs_in_every_reading,
     merge_array_assignments,
     physical_lines,
+    source_readings,
     source_without_alias,
     unresolved_subscript,
 )
@@ -1265,11 +1267,32 @@ class SourceAliasTests(unittest.TestCase):
         self.assertEqual(alias_readings(["${a::https://h/x"]), ("whole",))
         # The cut outside expansions cannot rule the others out where an expansion holds quotes or `case`.
         self.assertEqual(alias_readings(["https://h/x${_e:+\\}::}"]), ("whole",))
-        self.assertEqual(alias_readings(["${_p}-1.tar::https://h/x"]), ("whole",))
+        self.assertEqual(alias_readings(["${_p:-x}-1.tar::https://h/x"]), ("whole",))
         # No expansion before the first `::`: it is the separator.
-        for source in ("a::https://h/x", "a::https://h/${n}/x", "a::b::${c::1}", "", "a`b`", "a::b::c", "${a}"):
+        for source in ("a::https://h/x", "a::https://h/${n}/x", "a::b::${c::1}", "", "a`b`", "a::b::c", "${a}",
+                       "${_p}-1.tar::https://h/x", "$pkgname-$pkgver.tgz::https://h/x", "${pkgname}::git+https://h/r"):
             with self.subTest(source=source):
                 self.assertEqual(alias_readings([source]), ())
+
+    def test_source_readings_name_the_default_first(self) -> None:
+        self.assertEqual(source_readings("a::https://h/x"), ("first",))
+        self.assertEqual(source_readings("https://h/${_n::1}/x"), ("first", "outside", "whole"))
+
+    def test_vcs_in_every_reading_needs_all_readings_to_agree(self) -> None:
+        cases = {
+            "git+https://h/r.git#tag=v1": True,
+            "name::git+https://h/r.git": True,
+            "https://h/a.tar.gz": False,
+            "https://h/${_n::git+https://x/r.git}": False,
+            "git+https://h/${_n::1}/r.git": True,
+            "https://h/${_n::1}/r.tar": False,
+            "${pkgname}::git+https://github.com/a/b": True,
+            "$pkgname-$pkgver::svn+https://x/y": True,
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertIs(is_vcs_in_every_reading(source), expected)
+        self.assertIs(is_vcs_in_every_reading(None), False)
 
 
 if __name__ == "__main__":

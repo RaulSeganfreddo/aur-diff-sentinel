@@ -27,8 +27,10 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     is_checksum_name,
     is_pkgbuild,
     is_source_name,
+    is_vcs_in_every_reading,
     is_vcs_source,
     parse_url,
+    source_readings,
     source_without_alias,
     srcinfo_key_value,
 )
@@ -796,8 +798,8 @@ def _inherited_checksum_skips(arrays: DiffArrays, reported: list[Finding]) -> li
     for finding in reported:
         line = (finding.filename, finding.line_number)
         reported_lines[line] = min(reported_lines.get(line, len(severities)), severities.index(finding.severity))
-    old_positions: dict[str, dict[str, list[int]]] = {}
-    previous: dict[tuple[str, str | None, str], str | None] = {}
+    old_positions: dict[str, dict[tuple[tuple[str, str], ...], list[int]]] = {}
+    previous: dict[tuple[str, str | None, tuple[tuple[str, str], ...]], str | None] = {}
     findings: list[Finding] = []
 
     for (suffix, algorithm), new_array in checksum_arrays_by_algorithm(arrays.new_state, arrays.suffix_key).items():
@@ -806,7 +808,7 @@ def _inherited_checksum_skips(arrays: DiffArrays, reported: list[Finding]) -> li
             continue
         if suffix not in old_positions:
             # Without an old source array, every source is new to the baseline.
-            positions: dict[str, list[int]] = {}
+            positions: dict[tuple[tuple[str, str], ...], list[int]] = {}
             old_source = old_sources.get(suffix)
             for old in old_source.values if old_source is not None else ():
                 positions.setdefault(_source_identity(old.value), []).append(old.index)
@@ -850,12 +852,20 @@ def _first_verified_checksum(positions: list[int] | None, old_arrays: list[Parse
     return "SKIP"
 
 
-def _source_identity(source: str) -> str:
-    """Compare sources without their alias, and VCS sources without the ref."""
-    source = source_without_alias(source)
-    if is_vcs_source(source):
-        source = source.partition("#")[0]
-    return source
+def _source_identity(source: str) -> tuple[tuple[str, str], ...]:
+    """Compare sources without their alias, and VCS sources without the ref.
+
+    The identity holds the source as each reading of its alias sees it, with the
+    name of the reading, so two sources match only when they match in all of them.
+    """
+    identities = []
+    for reading in source_readings(source):
+        with alias_reading(reading):
+            value = source_without_alias(source)
+            if is_vcs_source(value):
+                value = value.partition("#")[0]
+            identities.append((reading, value))
+    return tuple(identities)
 
 
 def _value_at(array: ParsedArray, index: int) -> str | None:
@@ -863,7 +873,7 @@ def _value_at(array: ParsedArray, index: int) -> str | None:
 
 
 def _skip_added_finding(new_value: ArrayValue, old_value: str | None, source: str | None) -> Finding:
-    severity = Severity.MEDIUM if is_vcs_source(source) else Severity.HIGH
+    severity = Severity.MEDIUM if is_vcs_in_every_reading(source) else Severity.HIGH
     return diff_finding(
         rule_id="checksum-skip-added",
         severity=severity,
