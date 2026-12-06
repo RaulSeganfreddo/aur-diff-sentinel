@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 import shlex
 from collections.abc import Callable, Hashable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import NamedTuple, TypeVar
@@ -1587,9 +1589,95 @@ def parse_url(url: str) -> ParseResult:
         return ParseResult(scheme.lower(), netloc, path, "", query, fragment)
 
 
+ALIAS_READINGS = ("outside", "last", "whole")
+_ALIAS_READING: ContextVar[str] = ContextVar("alias_reading", default="first")
+
+
 def source_without_alias(source: str) -> str:
+    """Drop the ``name::`` alias of a source: makepkg cuts the value at its first ``::``.
+
+    That is the default reading of the text. makepkg cuts the expanded value, so a
+    ``::`` inside an expansion (``${_n::1}``) is no separator there; inside
+    ``alias_reading()`` the alias is read in another way (see ``ALIAS_READINGS``).
+    """
+    reading = _ALIAS_READING.get()
+    if reading != "first":
+        return _alias_read(source, reading)
     alias, separator, value = source.partition("::")
     return value if separator else alias
+
+
+@contextmanager
+def alias_reading(reading: str) -> Iterator[None]:
+    """Read the alias of a source in one of ``ALIAS_READINGS`` instead of at its first ``::``."""
+    token = _ALIAS_READING.set(reading)
+    try:
+        yield
+    finally:
+        _ALIAS_READING.reset(token)
+
+
+def alias_readings(sources: Iterable[str]) -> tuple[str, ...]:
+    """Return the readings of ``ALIAS_READINGS`` that differ from the default one for some of ``sources``.
+
+    Only a source with a possible expansion (``$`` or a backquote) before its first ``::`` is read again: a
+    ``::`` with none of them before it is the separator. The splitter that finds the cut outside expansions
+    does not see quotes or ``case`` patterns inside an expansion, so its agreement with the first ``::``
+    does not rule the other readings out.
+    """
+    differing: dict[str, None] = {}
+    for source in sources:
+        head = source.partition("::")[0]
+        if len(head) == len(source) or ("$" not in head and "`" not in head):
+            continue
+        default = source.partition("::")[2]
+        for reading in ALIAS_READINGS:
+            if reading not in differing and _alias_read(source, reading) != default:
+                differing[reading] = None
+    return tuple(differing)
+
+
+def _alias_read(source: str, reading: str) -> str:
+    """Cut the alias off ``source``: ``outside`` at the first ``::`` outside expansions (the first one when they do
+    not close), ``last`` at the last ``::``, ``whole`` nowhere. Each is the right cut for some value, and one of
+    them stands in where another cannot tell the expansions apart."""
+    if reading == "last":
+        return source.rpartition("::")[2]
+    if reading == "whole":
+        return source
+    index = _alias_separator(source)
+    if index is None:
+        return source.partition("::")[2] if "::" in source else source
+    return source[index + 2 :] if index >= 0 else source
+
+
+def _alias_separator(source: str) -> int | None:
+    """Return the index of the first ``::`` outside expansions, -1 when there is none, None when they do not close.
+
+    The text is read after quote removal, so a backslash is an ordinary character. Inside ``${…}`` only a nested
+    expansion and the closing brace count; inside ``$(…)`` the parentheses do too.
+    """
+    closers: list[str] = []
+    in_backquotes = False
+    index = 0
+    while index < len(source):
+        char = source[index]
+        if in_backquotes:
+            in_backquotes = char != "`"
+        elif char == "`":
+            in_backquotes = True
+        elif char == "$" and source[index + 1 : index + 2] in {"{", "("}:
+            closers.append("}" if source[index + 1] == "{" else ")")
+            index += 1
+        elif closers:
+            if char == "(" and closers[-1] == ")":
+                closers.append(")")
+            elif char == closers[-1]:
+                closers.pop()
+        elif source.startswith("::", index):
+            return index
+        index += 1
+    return None if closers or in_backquotes else -1
 
 
 def split_array_values(segment: str, *, quoted_fallback: bool = False) -> list[str]:

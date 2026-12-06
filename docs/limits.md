@@ -72,6 +72,16 @@ analysis. Manual review is still required.
   the text alone cannot rule out. Changed URLs are paired by position, so
   removing one entry can report a domain change between unrelated entries, even
   to a host the array already used.
+- makepkg cuts the `name::` alias of a source in its expanded value, so a `::`
+  inside `${…}`, `$(…)` or backquotes (`${_n::1}`) is no separator. A source that
+  may hold such a `::` is compared in several readings (cut at the first `::`, at
+  the first one outside expansions, at the last, or not at all) and the findings
+  are united. A `::` that only an expansion produces at run time, or one written
+  inside an expansion's default (`${_y:-c::}https://…`), is not followed, nor
+  is a `::` that is none of those cuts when expansions with quotes or `case`
+  patterns stand on both sides of it, and
+  the check that matches a `SKIP` to its source, and the one that tells a VCS
+  source from another, still cut at the first `::`.
 - The same pairing by position applies to `.SRCINFO` source lines, so an entry
   inserted before an updated one can be reported as a domain change.
 - A URL added to both files is reported once, unless its `PKGBUILD` value has a

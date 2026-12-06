@@ -7,6 +7,8 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     ARRAY_READERS,
     ArrayCollector,
     ArrayReader,
+    alias_reading,
+    alias_readings,
     array_readers,
     collect_arrays_from_text,
     is_checksum_name,
@@ -14,6 +16,7 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     is_source_name,
     merge_array_assignments,
     physical_lines,
+    source_without_alias,
     unresolved_subscript,
 )
 
@@ -1207,6 +1210,66 @@ class PhysicalLinesTests(unittest.TestCase):
     def test_keepends_preserves_lone_control_characters(self) -> None:
         text = "curl url \x0c| bash\nnext line"
         self.assertEqual(physical_lines(text, keepends=True), ["curl url \x0c| bash\n", "next line"])
+
+
+class SourceAliasTests(unittest.TestCase):
+    def test_alias_is_cut_at_the_first_separator_outside_expansions(self) -> None:
+        cases = {
+            "a.tar.gz::https://h/x": "https://h/x",
+            "https://h/x": "https://h/x",
+            # makepkg cuts the expanded value: a `::` inside an expansion is not the separator.
+            "https://h/${_n::1}/x": "https://h/${_n::1}/x",
+            "${_pkgname}-${pkgver}.tar.xz::https://h/${pkgver}/f": "https://h/${pkgver}/f",
+            "${_n::1}.tar::https://h/${_n::2}/f": "https://h/${_n::2}/f",
+            "${a:-${b::1}}::https://h/x": "https://h/x",
+            "${x:-a::b}::https://h/x": "https://h/x",
+            "$(echo a::b)::https://h/x": "https://h/x",
+            "$((1 ? 2 : 3))::https://h/x": "https://h/x",
+            "$(a (b::c))::https://h/x": "https://h/x",
+            "`echo a::b`::https://h/x": "https://h/x",
+            "https://h/`true ::`/x": "https://h/`true ::`/x",
+            # A bare bracket in a default does not change where the expansion ends.
+            "${_n::1}${_m:-(}z::https://h/x": "https://h/x",
+            "${_m:-{}${_n::1}z::https://h/x": "https://h/x",
+            # The text is read after quote removal: a backslash is an ordinary character.
+            "\\${_n::1}::https://h/x": "https://h/x",
+            "x\\::https://h/x": "https://h/x",
+            # An expansion that does not close is cut as before.
+            "${a::https://h/x": "https://h/x",
+            "a)::https://h/x": "https://h/x",
+            "$(a}::https://h/x": "https://h/x",
+            "`a::https://h/x": "https://h/x",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source), alias_reading("outside"):
+                self.assertEqual(source_without_alias(source), expected)
+
+    def test_other_readings_cut_at_the_last_separator_or_nowhere(self) -> None:
+        source = "a${x::1}b::https://h/${y::2}/f"
+        with alias_reading("last"):
+            self.assertEqual(source_without_alias(source), "2}/f")
+        with alias_reading("whole"):
+            self.assertEqual(source_without_alias(source), source)
+
+    def test_alias_reading_is_unchanged_outside_the_context(self) -> None:
+        self.assertEqual(source_without_alias("https://h/${_n::1}/x"), "1}/x")
+        with alias_reading("outside"):
+            self.assertEqual(source_without_alias("https://h/${_n::1}/x"), "https://h/${_n::1}/x")
+        self.assertEqual(source_without_alias("https://h/${_n::1}/x"), "1}/x")
+
+    def test_readings_differ_only_for_a_value_that_may_hold_an_expansion(self) -> None:
+        self.assertEqual(alias_readings(["https://h/${_n::1}/x"]), ("outside", "whole"))
+        self.assertEqual(alias_readings(["https://h/`true ::`/x"]), ("outside", "whole"))
+        self.assertEqual(alias_readings(["a${x::1}b::https://h/${y::2}/f"]), ("outside", "last", "whole"))
+        self.assertEqual(alias_readings(["${_m:-c::}https://h/x"]), ("outside", "whole"))
+        self.assertEqual(alias_readings(["${a::https://h/x"]), ("whole",))
+        # The cut outside expansions cannot rule the others out where an expansion holds quotes or `case`.
+        self.assertEqual(alias_readings(["https://h/x${_e:+\\}::}"]), ("whole",))
+        self.assertEqual(alias_readings(["${_p}-1.tar::https://h/x"]), ("whole",))
+        # No expansion before the first `::`: it is the separator.
+        for source in ("a::https://h/x", "a::https://h/${n}/x", "a::b::${c::1}", "", "a`b`", "a::b::c", "${a}"):
+            with self.subTest(source=source):
+                self.assertEqual(alias_readings([source]), ())
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ from aur_diff_sentinel.pkgbuild_diff_parser import (
 from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayValue,
     ParsedArray,
+    alias_reading,
+    alias_readings,
     array_suffix,
     checksum_algorithm,
     is_checksum_name,
@@ -91,7 +93,22 @@ def compare_source_urls(
     removed: list[ArrayValue],
     added: list[ArrayValue],
 ) -> list[Finding]:
-    """Compare source URLs, keeping the HTTP(S)-only comparison and adding one over every scheme with a host."""
+    """Compare source URLs, keeping the HTTP(S)-only comparison and adding one over every scheme with a host.
+
+    A source with a ``::`` that may sit in an expansion (``${_n::1}``) is read more than once, with its
+    alias cut at its first ``::`` and in the other ways ``alias_readings`` names, and the findings are united.
+    """
+    findings = _compare_urls(removed, added)
+    for reading in alias_readings(value.value for value in (*removed, *added)):
+        with alias_reading(reading):
+            findings = merge_array_findings(findings, _compare_urls(removed, added))
+    return findings
+
+
+def _compare_urls(
+    removed: list[ArrayValue],
+    added: list[ArrayValue],
+) -> list[Finding]:
     findings = _compare_url_groups(
         _source_url_groups(removed), _source_url_groups(added), _append_url_change_findings,
     )
@@ -403,11 +420,14 @@ def dedupe_srcinfo_source_findings(
         finding.filename for finding in [*existing, *srcinfo_findings]
     )
     pkgbuild_url_changes = {
-        (units[finding.filename], finding.rule_id, _srcinfo_dedupe_key(finding))
+        (units[finding.filename], finding.rule_id, key)
         for finding in existing
         if finding.rule_id in SRCINFO_URL_RULE_IDS and is_pkgbuild(finding.filename)
+        for key in _pkgbuild_dedupe_keys(finding)
     }
-    covered = _srcinfo_urls_reported_by_pkgbuild(existing, srcinfo_findings, units)
+    # makepkg cuts an alias in the expanded value, and ``.SRCINFO`` holds that value.
+    with alias_reading("outside"):
+        covered = _srcinfo_urls_reported_by_pkgbuild(existing, srcinfo_findings, units)
     return [
         finding
         for index, finding in enumerate(srcinfo_findings)
@@ -480,7 +500,8 @@ def _matches_template(template: str, url: str) -> bool:
     """
     if len(template) > TEMPLATE_MAX_LENGTH or len(url) > TEMPLATE_MAX_LENGTH:
         return False
-    segments = _template_segments(template)
+    endpoint = _source_endpoint(template)
+    segments = _template_segments(template, _forge_host(endpoint[1]) if endpoint else "")
     url_segments = url.split("/")
     if segments is None or len(segments) != len(url_segments):
         return False
@@ -498,10 +519,11 @@ def _matches_template(template: str, url: str) -> bool:
 
 
 @lru_cache(maxsize=1024)
-def _template_segments(template: str) -> tuple[tuple[str, bool], ...] | None:
+def _template_segments(template: str, forge: str) -> tuple[tuple[str, bool], ...] | None:
     """Split a PKGBUILD URL into ``(fnmatch pattern, has a variable)`` per ``/`` segment.
 
-    Returns None when a variable fills a whole segment or a forge's owner segment.
+    ``forge`` is the template's host as the forge list spells it, or empty. Returns None when a variable
+    fills a whole segment or a forge's owner segment.
     """
     segments: list[tuple[list[str], bool, bool]] = [([], False, False)]
     for position, piece in enumerate(SHELL_EXPANSION_RE.split(template)):
@@ -515,13 +537,33 @@ def _template_segments(template: str) -> tuple[tuple[str, bool], ...] | None:
             if part:
                 pattern, has_variable, _has_literal = segments[-1]
                 segments[-1] = ([*pattern, re.sub(r"([*?\[])", r"[\1]", part)], has_variable, True)
-    endpoint = _source_endpoint(template)
-    forge = _forge_host(endpoint[1]) if endpoint else ""
     owner_index = 3 + (forge in FORGE_OWNER_AFTER)
     for index, (_pattern, has_variable, has_literal) in enumerate(segments):
         if has_variable and (not has_literal or (forge in FORGE_HOSTS and index == owner_index)):
             return None
     return tuple(("".join(pattern), has_variable) for pattern, has_variable, _ in segments)
+
+
+def _pkgbuild_dedupe_keys(finding: Finding) -> set[tuple[object, ...]]:
+    """Return the key of a ``PKGBUILD`` finding under each reading of its alias.
+
+    A reading that cuts the value where it holds no host gives a key that names no URL; it is left out, or
+    a ``.SRCINFO`` finding about another host with the same gap would match it.
+    """
+    keys = {_srcinfo_dedupe_key(finding)}
+    readings = alias_readings((finding.old_value or "", finding.new_value or ""))
+    for reading in readings:
+        with alias_reading(reading):
+            keys.add(_srcinfo_dedupe_key(finding))
+    return {key for key in keys if _names_a_host(key)} if readings else keys
+
+
+def _names_a_host(key: tuple[object, ...]) -> bool:
+    if key[0] == "owner":
+        return True
+    if key[0] == "repository":
+        return key[1] is not None and bool(key[1][0])  # type: ignore[index]
+    return not any(str(part).endswith("://") for part in key)
 
 
 def _srcinfo_dedupe_key(finding: Finding) -> tuple[object, ...]:

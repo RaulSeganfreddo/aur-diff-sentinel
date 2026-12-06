@@ -4,7 +4,8 @@ import unittest
 from urllib.parse import urlparse
 
 from aur_diff_sentinel.models import Severity
-from aur_diff_sentinel.pkgbuild_syntax import parse_url
+from aur_diff_sentinel.pkgbuild_syntax import alias_reading, parse_url
+from aur_diff_sentinel.source_checksum_diff import _template_segments
 from aur_diff_sentinel.scanner import scan_diff_text
 
 from tests.test_srcinfo_sources import diff, findings_with
@@ -301,6 +302,122 @@ class MalformedSourceUrlTests(unittest.TestCase):
             ("https", "[evil", "/a/b", "x", "y"),
         )
         self.assertEqual(parse_url("[bad").scheme, "")
+
+
+class AliasInExpansionTests(unittest.TestCase):
+    """A ``::`` inside ``${…}`` is not the alias separator: makepkg cuts the expanded value."""
+
+    OLD = "https://github.com/alice/tool/archive/v1.tar.gz"
+
+    def found(self, old: str, new: str, rule_id: str) -> list[tuple[Severity, str | None]]:
+        return [(f.severity, f.new_value) for f in findings_with(scan_diff_text(source_change(old, new)), rule_id)]
+
+    def test_url_with_a_substring_expansion_is_compared(self) -> None:
+        cases = {
+            "source-domain-changed": ("https://old.example/a-1.tar.gz", "https://new.example/${_n::1}/a-1.tar.gz", Severity.HIGH),
+            "source-owner-changed": (self.OLD, "https://github.com/evil/${_n::1}/archive/v1.tar.gz", Severity.HIGH),
+            "https-to-http-downgrade": ("https://old.example/a.tar.gz", "http://old.example/${_n::1}/a.tar.gz", Severity.HIGH),
+            "vcs-ref-unpinned": (
+                "git+https://github.com/alice/tool.git#tag=v1",
+                "git+https://github.com/alice/tool.git#branch=${_b::4}",
+                Severity.MEDIUM,
+            ),
+        }
+        for rule_id, (old, new, severity) in cases.items():
+            with self.subTest(rule_id=rule_id):
+                self.assertEqual(self.found(old, new, rule_id), [(severity, new)])
+        added = scan_diff_text(diff(' source=("https://old.example/a-1.tar.gz"', '+        "https://new.example/${_n::1}/b.tar.gz"', " )"))
+        self.assertIn("https://new.example/${_n::1}/b.tar.gz", [f.new_value for f in findings_with(added, "source-url-added")])
+
+    def test_alias_in_front_of_a_url_with_an_expansion_is_still_cut(self) -> None:
+        old = "a-1.tar.gz::https://old.example/a-1.tar.gz"
+        for new in (
+            "${_pkgname}-${pkgver}.tar.xz::https://new.example/${pkgver}/f.tar.xz",
+            "${_n::1}.tar::https://new.example/${_n::2}/f.tar",
+            "${x:-a::b}::https://new.example/f.tar",
+        ):
+            with self.subTest(new=new):
+                self.assertEqual(self.found(old, new, "source-domain-changed"), [(Severity.HIGH, new)])
+
+    def test_reading_that_only_the_first_separator_gives_is_kept(self) -> None:
+        # With the separator inside the braces the value is not a URL for makepkg, but the first
+        # `::` of the text names one, and a review of it costs nothing.
+        new = "foo${x::https://evil.example/y}"
+        found = self.found("https://old.example/a.tar.gz", new, "source-domain-changed")
+        self.assertEqual(found, [(Severity.HIGH, new)])
+
+    def test_expansions_a_hostile_value_pads_around_the_separator_do_not_hide_the_url(self) -> None:
+        cases = {
+            "backquotes only": "https://evil.example/`true ::`/x.tar.gz",
+            "bare bracket in a default": "${_n::1}${_m:-(}z::https://evil.example/x.tar.gz",
+            "bare brace in a default": "${_m:-{}${_n::1}z::https://evil.example/x.tar.gz",
+            "escaped backslash before an expansion": "\\\\${_n::1}::https://evil.example/x.tar.gz",
+            "backslash before the separator": "${_n::1}x\\\\::https://evil.example/x.tar.gz",
+            # The expansion holds a quote, an escape or a `case`, which end it early for a reader that skips them.
+            "escaped brace": "https://evil.example/x${_e:+\\}::}",
+            "quoted parenthesis": "https://evil.example/x$(printf ')' >/dev/null; : ::)",
+            "case pattern": "https://evil.example/x$(case a in a) : ::;; esac)",
+        }
+        for name, new in cases.items():
+            with self.subTest(name):
+                found = self.found("https://old.example/a-1.tar.gz", new, "source-domain-changed")
+                self.assertEqual([severity for severity, _ in found], [Severity.HIGH])
+        downgrade = self.found("https://old.example/a.tar.gz", "http://old.example/`true ::`/a.tar.gz", "https-to-http-downgrade")
+        self.assertEqual([severity for severity, _ in downgrade], [Severity.HIGH])
+
+    def test_template_shape_does_not_depend_on_the_reading_that_cached_it(self) -> None:
+        template = "https://github.com/e${_o::1}/t/x.tar.gz"
+        _template_segments.cache_clear()
+        with alias_reading("first"):
+            default = _template_segments(template, "github.com")
+        with alias_reading("outside"):
+            outside = _template_segments(template, "github.com")
+        # A variable in the owner of a forge fits no URL, whichever way the alias was cut first.
+        self.assertEqual((default, outside), (None, None))
+
+    def test_srcinfo_finding_about_another_host_is_not_hidden_by_a_value_with_no_host_to_cut(self) -> None:
+        text = "\n".join([
+            source_change("https://old.example/a-1.tar.gz", "https://evil.example/${n::1}/x"),
+            source_change("https://old.example/a-1.tar.gz", "https://evil2.example/${n::1}/x", filename=".SRCINFO"),
+        ])
+        found = {(f.filename, f.rule_id, f.new_value) for f in scan_diff_text(text)}
+        self.assertIn(("PKGBUILD", "source-domain-changed", "https://evil.example/${n::1}/x"), found)
+        self.assertIn((".SRCINFO", "source-domain-changed", "https://evil2.example/${n::1}/x"), found)
+
+    def test_unchanged_value_is_not_reported_and_an_unbalanced_one_is_read_whole(self) -> None:
+        self.assertEqual(self.found("https://old.example/a.tar.gz", "https://old.example/a.tar.gz", "source-domain-changed"), [])
+        # An expansion that does not close is a syntax error in Bash; the value is still read, in every way.
+        new = "https://new.example/${_n::1/a.tar.gz"
+        self.assertEqual(
+            self.found("https://old.example/a.tar.gz", new, "source-domain-changed"), [(Severity.HIGH, new)]
+        )
+
+    def test_domain_change_with_a_substring_expansion_is_reported_once_with_srcinfo(self) -> None:
+        text = "\n".join([
+            source_change("https://old.example/a-1.tar.gz", "https://new.example/${_n::1}/a-1.tar.gz"),
+            source_change("https://old.example/a-1.tar.gz", "https://new.example/n/a-1.tar.gz", filename=".SRCINFO"),
+        ])
+        self.assertEqual(
+            [(f.filename, f.rule_id) for f in scan_diff_text(text)], [("PKGBUILD", "source-domain-changed")]
+        )
+
+    def test_url_added_with_a_substring_expansion_is_reported_once_with_srcinfo(self) -> None:
+        text = "\n".join([
+            diff(' source=("https://example.com/a-1.tar.gz"', '+        "https://example.com/pkg/x-${_n::1}.tar.gz"', " )"),
+            diff(" source = https://example.com/a-1.tar.gz", "+source = https://example.com/pkg/x-n.tar.gz", filename=".SRCINFO"),
+        ])
+        added = [(f.filename, f.new_value) for f in findings_with(scan_diff_text(text), "source-url-added")]
+        self.assertEqual(
+            [filename for filename, value in added if "x-" in (value or "")], ["PKGBUILD"],
+        )
+
+    def test_srcinfo_url_added_is_not_covered_by_a_variable_owner_with_a_substring_expansion(self) -> None:
+        text = "\n".join([
+            diff(' source=("https://github.com/alice/tool/archive/v1.tar.gz"', '+        "https://github.com/e${_o::1}/t/x.tar.gz"', " )"),
+            diff(" source = https://github.com/alice/tool/archive/v1.tar.gz", "+source = https://github.com/evil/t/x.tar.gz", filename=".SRCINFO"),
+        ])
+        added = [(f.filename, f.new_value) for f in findings_with(scan_diff_text(text), "source-url-added")]
+        self.assertIn((".SRCINFO", "https://github.com/evil/t/x.tar.gz"), added)
 
 
 if __name__ == "__main__":

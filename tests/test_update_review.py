@@ -1347,6 +1347,16 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
                     [(f.severity, f.new_value) for f in findings], [(severity, new_git.strip("'"))]
                 )
 
+    def test_substring_expansion_in_a_source_url_does_not_hide_its_domain_change(self) -> None:
+        new_url = "https://evil.example/${_n::1}/x.tar.gz"
+        result = self.review(
+            self.pkgbuild("1.0"),
+            self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 5, f"'{new_url}'")),
+            srcinfo=self.SRCINFO,
+        )
+        findings = self.array_findings(result, "source-domain-changed")
+        self.assertEqual([(f.severity, f.filename, f.new_value) for f in findings], [(Severity.HIGH, "PKGBUILD", new_url)])
+
     def test_malformed_source_url_does_not_stop_the_review(self) -> None:
         result = self.review(
             self.pkgbuild("1.0"),
