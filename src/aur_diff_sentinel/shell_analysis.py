@@ -325,7 +325,8 @@ def command_prefix_length(tokens: list[str]) -> int:
 
     Mirrors :func:`_strip_command_prefix`'s notion of a prefix (reserved words,
     group openers, a function header, variable assignments, ``env``,
-    ``command``, ``sudo``/``doas`` and their options), letting a caller locate
+    ``command``, ``sudo``/``doas``, ``exec``/``nohup``/``nice``/``timeout``/
+    ``setsid`` and their options), letting a caller locate
     where that prefix ends in the raw source text ``tokens`` was derived from.
     Only whole words count: a ``(`` glued to the first word is rewritten in
     place and leaves the length unchanged.
@@ -350,6 +351,12 @@ def _strip_command_prefix(tokens: list[str]) -> list[str]:
             continue
         if command in {"sudo", "doas"}:
             index = _strip_privilege_prefix(tokens, index + 1, command=command)
+            continue
+        if (wrapper := _WRAPPERS.get(command)) is not None:
+            next_index = _skip_wrapper_options(tokens, index + 1, wrapper)
+            if next_index is None:
+                break
+            index = min(next_index + wrapper.operands, len(tokens))
             continue
         break
     return tokens[index:]
@@ -436,6 +443,55 @@ def _strip_command_builtin_prefix(tokens: list[str], index: int) -> int:
             index += 1
             continue
         break
+    return index
+
+
+class _Wrapper(NamedTuple):
+    """Options of a command that runs another command (``nice``, ``timeout`` …)."""
+
+    flags: frozenset[str] = frozenset()
+    values: frozenset[str] = frozenset()  # options whose value is the next word
+    joined: re.Pattern[str] | None = None  # options carrying their value (``-n5``)
+    operands: int = 0  # words between the options and the wrapped command
+
+
+_WRAPPERS = {
+    "exec": _Wrapper(flags=frozenset({"-c", "-l", "-cl", "-lc"}), values=frozenset({"-a"})),
+    "nohup": _Wrapper(),
+    "setsid": _Wrapper(flags=frozenset({"-c", "--ctty", "-f", "--fork", "-w", "--wait"})),
+    "nice": _Wrapper(
+        values=frozenset({"-n", "--adjustment"}),
+        joined=re.compile(r"--adjustment=|-n.|--?[0-9]+$"),
+    ),
+    "timeout": _Wrapper(
+        flags=frozenset({"-f", "--foreground", "-p", "--preserve-status", "-v", "--verbose"}),
+        values=frozenset({"-k", "--kill-after", "-s", "--signal"}),
+        joined=re.compile(r"--kill-after=|--signal=|-[ks]."),
+        operands=1,  # DURATION
+    ),
+}
+
+
+def _skip_wrapper_options(tokens: list[str], index: int, wrapper: _Wrapper) -> int | None:
+    """Return where the wrapped command starts, or ``None`` for an option not listed.
+
+    An option the table does not know leaves the wrapper in place, so the command
+    after it is not read: the same silence as before, never a guessed command.
+    """
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            return index + 1
+        if not token.startswith("-") or token == "-":
+            return index
+        if token in wrapper.flags:
+            index += 1
+        elif token in wrapper.values:
+            index += 2
+        elif wrapper.joined is not None and wrapper.joined.match(token):
+            index += 1
+        else:
+            return None
     return index
 
 

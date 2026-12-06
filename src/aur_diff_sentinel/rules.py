@@ -87,7 +87,7 @@ def _strip_raw_command_prefix(segment_prefix: str, *, word_count: int) -> str:
 
     ``segment_prefix`` is the raw, quote-preserved text of a shell segment up
     to (but not including) a substitution's opening delimiter. It may still
-    contain a ``sudo``/``doas``/``env``/``command`` prefix even though the
+    contain a ``sudo``/``doas``/``env``/``command`` or wrapper (``nohup``, ``nice``, ``timeout`` …) prefix even though the
     tokens used to identify the interpreter have already had that prefix
     stripped (see :func:`command_prefix_length`); this drops the same number
     of words from the raw text so it lines up with the stripped tokens.
@@ -142,7 +142,7 @@ def _substitution_executes(line: SourceLine, producer) -> bool:
     --v "$(curl ...)"``) is not itself executed: only the ``-c`` payload of
     sh/bash/dash/zsh, the first operand (script) of sh/bash/dash/zsh/source/.,
     or any operand of eval counts. The interpreter may itself be preceded by a
-    ``sudo``/``doas``/``env``/``command`` prefix (e.g. ``sudo bash -c
+    ``sudo``/``doas``/``env``/``command`` or wrapper prefix (e.g. ``sudo bash -c
     "$(curl ...)"``), so the same prefix is dropped from the raw segment text
     before checking that the substitution sits in the interpreter's own
     ``-c``/script position rather than merely among its arguments.
