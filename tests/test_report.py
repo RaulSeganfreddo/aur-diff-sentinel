@@ -164,7 +164,7 @@ class ReportTests(unittest.TestCase):
         ]
         report = format_update_review(result(review("busy-pkg", findings=findings)))
         self.assertIn(
-            "- busy-pkg: source domain changed, checksum SKIP added, remote download piped to shell, +1 more",
+            "- busy-pkg: source domain changed, checksum SKIP added, remote download piped to shell or interpreter, +1 more",
             report,
         )
 

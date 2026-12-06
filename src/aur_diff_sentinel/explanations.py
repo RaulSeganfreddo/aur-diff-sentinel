@@ -27,10 +27,10 @@ EXPLANATIONS: dict[str, Explanation] = {
         summary="eval used",
     ),
     "curl-pipe-shell": Explanation(
-        what="A remote download (curl or wget) is piped directly into a shell.",
+        what="A remote download (curl or wget) is piped directly into a shell, or into an interpreter that runs the program it reads from stdin.",
         why="Executing downloaded content directly bypasses normal source review and verification.",
         inspect="Check what is being downloaded and whether it should be declared in source=() instead.",
-        summary="remote download piped to shell",
+        summary="remote download piped to shell or interpreter",
     ),
     "setuid-permission": Explanation(
         what="A file is being installed with setuid or setgid permission bits.",
@@ -69,10 +69,10 @@ EXPLANATIONS: dict[str, Explanation] = {
         summary="shell source command",
     ),
     "decoded-pipe-shell": Explanation(
-        what="Decoded content (base64, xxd, or openssl) is piped directly into a shell.",
+        what="Decoded content (base64, xxd, or openssl) is piped directly into a shell, or into an interpreter that runs the program it reads from stdin.",
         why="Decoding and executing content can hide malicious commands from casual inspection.",
         inspect="Examine what is being decoded and why it cannot be written as readable script code.",
-        summary="decoded content piped into shell",
+        summary="decoded content piped into shell or interpreter",
     ),
     "inline-interpreter-command": Explanation(
         what="An inline interpreter command (python -c, perl -e, awk system) was detected.",

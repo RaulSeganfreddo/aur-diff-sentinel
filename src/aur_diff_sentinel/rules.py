@@ -16,6 +16,7 @@ from aur_diff_sentinel.shell_analysis import (
     command_prefix_length,
     command_substitution_spans,
     pipeline_feeds,
+    reads_program_from_stdin,
     shell_commands,
     shell_segments,
     tokens_from_shell_segment,
@@ -73,7 +74,8 @@ def _pipeline_match(line: SourceLine, producer) -> bool:
 
 
 def _is_shell_command(tokens: list[str]) -> bool:
-    return command_name(tokens[0]) in SHELL_INTERPRETERS
+    """A shell, or an interpreter that runs the program it reads from stdin."""
+    return command_name(tokens[0]) in SHELL_INTERPRETERS or reads_program_from_stdin(tokens)
 
 
 _SUBSTITUTION_TARGET_PREFIX_RE = re.compile(
@@ -150,7 +152,9 @@ def _substitution_executes(line: SourceLine, producer) -> bool:
     for tokens, segment in shell_segments(line.content):
         command = command_name(tokens[0])
         # ``bash<<<"$(...)"`` glues the shell to its here-string in one word.
-        here_string_shell = command_name(tokens[0].partition("<<<")[0]) in SHELL_INTERPRETERS
+        here_string_shell = command_name(
+            tokens[0].partition("<<<")[0]
+        ) in SHELL_INTERPRETERS or reads_program_from_stdin(tokens)
         if command not in SUBSTITUTION_EXECUTORS and not here_string_shell:
             continue
         prefix_length = command_prefix_length(tokens_from_shell_segment(segment))
@@ -290,7 +294,7 @@ RULES: list[Rule] = [
         id="curl-pipe-shell",
         severity=Severity.HIGH,
         matcher=_curl_pipe_shell,
-        message="Remote download piped into a shell",
+        message="Remote download piped into a shell or interpreter",
         hint="Executing downloaded content directly bypasses normal source review.",
     ),
     Rule.contextual(
@@ -339,7 +343,7 @@ RULES: list[Rule] = [
         id="decoded-pipe-shell",
         severity=Severity.HIGH,
         matcher=_decoded_pipe_shell,
-        message="Decoded content piped into a shell",
+        message="Decoded content piped into a shell or interpreter",
         hint="Decoding content and executing it through a shell can hide behavior from review.",
     ),
     Rule.regex(

@@ -13,11 +13,16 @@ analysis. Manual review is still required.
 - Some shell constructs can be missed: a diff that changes only one line of a
   multi-line (`\`) command and here-documents.
 - Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups,
-  `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell. A group
+  `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell. `python`,
+  `perl`, `ruby`, `node` and `php` count as shells only when they read their program
+  from stdin: no argument, or `-` (`--` for `php`), after the few flags the tool
+  lists (for example `python3 -u -`). A group
   that is not closed on the same line keeps the line-by-line reading, payloads
   nested more than two levels deep are not followed, a here-string word that only
-  contains a download (`"x $(curl …)"`) is not read as a script, and a program
-  other than `sh`, `bash`, `dash` or `zsh` reading a pipe is not treated as a shell.
+  contains a download (`"x $(curl …)"`) is not read as a script, an interpreter
+  given a program (`-c`, `-e`, `-m`, a script path) or an option the tool does not list
+  is read as taking data, and `python3 -c "$(curl …)"` or `python3 <(curl …)` are not
+  followed.
 - In `--diff` mode, function context comes only from the lines inside each hunk;
   `updates` uses the full candidate file.
 - In `--diff` mode, a value inside a long multi-line array whose opening line is

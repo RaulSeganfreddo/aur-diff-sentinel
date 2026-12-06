@@ -515,6 +515,65 @@ def _strip_privilege_prefix(tokens: list[str], index: int, *, command: str) -> i
     return index
 
 
+# Interpreters that run a program read from standard input. Only the flags listed
+# (they take no value and supply no program) may precede it: any other argument is
+# a script, a ``-c``/``-e`` payload or an option not listed, so the pipe is data.
+# The last field is the word that means "program on stdin" (``php -`` does not).
+_STDIN_INTERPRETERS: tuple[tuple[re.Pattern[str], frozenset[str], str], ...] = (
+    (
+        re.compile(r"python(?:[23](?:\.[0-9]+t?)?)?"),
+        frozenset({"-u", "-B", "-s", "-S", "-E", "-I", "-O", "-OO", "-q", "-v"}),
+        "-",
+    ),
+    (re.compile(r"perl"), frozenset({"-w", "-W", "-X", "-T", "-t"}), "-"),
+    (re.compile(r"ruby"), frozenset({"-w", "-W"}), "-"),
+    (re.compile(r"node"), frozenset({"--no-warnings"}), "-"),
+    (re.compile(r"php"), frozenset({"-n", "-q"}), "--"),
+)
+# A redirection word: operator, then its target; with no target (``>``, ``<<<``)
+# the target is the next word.
+_REDIRECTION_TOKEN_RE = re.compile(
+    r"([0-9]*(?:&>>|&>|<<<|<<-|<<|<>|<&|>&|>>|>\||<|>))(.*)", re.DOTALL
+)
+
+
+def reads_program_from_stdin(tokens: list[str]) -> bool:
+    """Return whether ``tokens`` is a non-shell interpreter running a program from stdin.
+
+    ``python3``, ``perl``, ``ruby``, ``node`` and ``php`` with no program argument
+    or with the word that selects stdin (``-``; ``--`` for php) read the program
+    from standard input, so a pipe or here-string into them executes it.
+    Redirections are skipped; any other argument (a script path, ``-c``/``-e``/
+    ``-m``/``-r`` or an option the table does not list) makes the input data.
+    A ``<<<`` here-string ends the reading: the words the shell split its
+    ``$(…)`` into are not arguments. Shells are not handled here: they run what
+    they are fed whatever their arguments are.
+    """
+    head, here_string, _target = tokens[0].partition("<<<")
+    name = command_name(head)
+    for pattern, flags, stdin_word in _STDIN_INTERPRETERS:
+        if pattern.fullmatch(name):
+            break
+    else:
+        return False
+    if here_string:
+        return True
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if (redirection := _REDIRECTION_TOKEN_RE.fullmatch(token)) is not None:
+            if redirection.group(1).endswith("<<<"):
+                return True
+            index += 1 if redirection.group(2) else 2
+        elif token == stdin_word:
+            return True
+        elif token in flags:
+            index += 1
+        else:
+            return False
+    return True
+
+
 def _shell_c_payload(tokens: list[str]) -> str | None:
     if command_name(tokens[0]) not in SHELL_INTERPRETERS:
         return None

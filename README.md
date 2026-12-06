@@ -166,7 +166,8 @@ Conservative regexes and lightweight context checks cover:
   `read`, `printf -v`, `mapfile`, `unset`, a `for` loop, `${name:=…}` or a name
   reference (`array-assigned-indirectly`). All are reported for manual review.
 - **Execution:** `eval`, shell indirection, sourced files, inline interpreters,
-  downloaded or decoded content piped into shells, and network use during builds.
+  downloaded or decoded content piped into shells or interpreters, and network use
+  during builds.
 - **System changes:** privilege commands, setuid/setgid permissions, writes
   outside `$pkgdir`, and package-manager commands in live-system contexts.
 - **Package metadata:** install-script references, added install scripts, pacman

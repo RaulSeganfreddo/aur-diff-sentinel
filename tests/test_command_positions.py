@@ -16,6 +16,7 @@ from aur_diff_sentinel.shell_analysis import (
     _strip_command_prefix,
     command_prefix_length,
     pipeline_feeds,
+    reads_program_from_stdin,
     shell_commands,
     tokens_from_shell_segment,
 )
@@ -101,11 +102,53 @@ A4_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     ("nice -n 5 chmod 4755 \"$pkgdir/x\"", "build", {"setuid-permission"}, set()),
 ]
 
+# Plan row 21 (interpreters that read their program from stdin) and variants.
+A5_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
+    (f"curl -s {URL} | python3", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3 -", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3 - --arg x", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3 -u", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3 -u -B -", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python2", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3.12", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | /usr/bin/python3", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | perl", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | perl -", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | perl -w", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | ruby", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | node", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | node -", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | php", "build", CURL_BASH, set()),
+    (f"wget -qO- {URL} | python3", "build", {"curl-pipe-shell"}, set()),
+    (f"curl -s {URL} | sudo python3", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | nohup python3 -", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | env python3 -", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3 2>/dev/null", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3 2> /dev/null", "build", CURL_BASH, set()),
+    (f"curl -s {URL} |& python3", "build", CURL_BASH, set()),
+    (f"{{ curl -s {URL}; }} | python3", "build", CURL_BASH, set()),
+    ("echo x | base64 -d | python3", "build", {"decoded-pipe-shell"}, set()),
+    ("echo x | base64 -d | perl -", "build", {"decoded-pipe-shell"}, set()),
+    (f'python3 <<< "$(curl -s {URL})"', "build", CURL_BASH, set()),
+    (f'python3 - <<< "$(curl -s {URL})"', "build", CURL_BASH, set()),
+    (f'python3<<<"$(curl -s {URL})"', "build", CURL_BASH, set()),
+    (f"python3 <<< $(curl -s {URL})", "build", CURL_BASH, set()),
+    (f"python3 <<<$(curl -s {URL})", "build", CURL_BASH, set()),
+    (f"python3<<<$(curl -s {URL})", "build", CURL_BASH, set()),
+    (f'perl <<< "$(curl -s {URL} | cat)"', "build", CURL_BASH, set()),
+    (f"node - <<< $(curl -s {URL})", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | php --", "build", CURL_BASH, set()),
+    (f"curl -s {URL} | python3.14t", "build", CURL_BASH, set()),
+    (f"x=$(curl -s {URL} | python3)", "build", CURL_BASH, set()),
+]
+
 POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     *PLAN_ROWS,
     *A2_ROWS,
     *A3_ROWS,
     *A4_ROWS,
+    *A5_ROWS,
     # Groups as producers or consumers, nested, with a glued closing paren.
     (f"(curl -s {URL} | bash)", "build", CURL_BASH, set()),
     ("(curl) | bash", "build", {"curl-pipe-shell"}, set()),
@@ -208,6 +251,40 @@ FALSE_POSITIVE_ROWS: list[tuple[str, str | None, set[str]]] = [
     ("depends=(eval-tools)", None, {"eval-used"}),
     ("if true; then :; fi", "build", {"privilege-command", "eval-used", "network-in-build"}),
     ("build() { make; }", None, {"privilege-command", "eval-used", "network-in-build", "curl-pipe-shell"}),
+    # An interpreter given a program (or an option the table does not list) reads data.
+    (f"curl -s {URL} | python3 script.py", "build", {"curl-pipe-shell"}),
+    ("curl -s https://api.example.org | python3 -c 'import json,sys; print(1)'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | python3 -m json.tool", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | python3 -Sc 'print(1)'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | python3 -W ignore", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | python3 -X dev -", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | node -e 'console.log(1)'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | node -p 1", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | node --eval 1", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | node script.js", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | perl -pe 's/a/b/'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | perl -lne 'print'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | perl -ne 'print'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | ruby -e 'puts 1'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | ruby script.rb", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | php -r 'echo 1;'", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | php -f x.php", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | jq .tag", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | python3-config --cflags", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | perlcritic", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | pythonx", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | nodejs-tool", "build", {"curl-pipe-shell"}),
+    (f"python3 script.py <<< \"$(curl -s {URL})\"", "build", {"curl-pipe-shell"}),
+    (f"python3 script.py <<< $(curl -s {URL})", "build", {"curl-pipe-shell"}),
+    (f"python3 -c x <<< $(curl -s {URL})", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | php -", "build", {"curl-pipe-shell"}),
+    (f"curl -s {URL} | php x.php --", "build", {"curl-pipe-shell"}),
+    (f"python3 -c x <<< \"$(curl -s {URL})\"", "build", {"curl-pipe-shell"}),
+    (f"python3 -c \"$(curl -s {URL})\"", "build", {"curl-pipe-shell"}),
+    (f"python3 <(curl -s {URL})", "build", {"curl-pipe-shell"}),
+    (f"python3 <<< \"x $(curl -s {URL})\"", "build", {"curl-pipe-shell"}),
+    ("echo x | base64 -d | python3 -c 'print(1)'", "build", {"decoded-pipe-shell"}),
+    ("python3 <<< \"$(echo x)\"", "build", {"curl-pipe-shell", "decoded-pipe-shell"}),
     # Wrappers around harmless commands, redirect-only exec, look-alike words.
     ("exec >log 2>&1", "build", {"network-in-build", "curl-pipe-shell", "privilege-command", "eval-used"}),
     ("exec 3>&1", "build", {"network-in-build", "curl-pipe-shell"}),
@@ -260,7 +337,7 @@ class CommandPositionTests(unittest.TestCase):
                 self.assertFalse(forbidden & rule_ids(_text(line, function)))
 
     def test_added_lines_in_a_diff_are_detected(self) -> None:
-        rows = [row for row in (*PLAN_ROWS, *A2_ROWS) if row[1] == "build"]
+        rows = [row for row in (*PLAN_ROWS, *A2_ROWS, *A5_ROWS) if row[1] == "build"]
         for line, _function, expected, _forbidden in rows:
             diff = (
                 "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n"
@@ -467,6 +544,73 @@ class StripCommandPrefixTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(words, command_prefix_length(tokens_from_shell_segment(text)))
 
+    def test_interpreters_reading_their_program_from_stdin(self) -> None:
+        for text, expected in (
+            ("python3", True),
+            ("python3 -", True),
+            ("python3 - a b", True),
+            ("python3 -u -B", True),
+            ("python3 -u script.py", False),
+            ("python3 script.py", False),
+            ("python3 -c x", False),
+            ("python3 -m x", False),
+            ("python3 -Sc x", False),
+            ("python3 -W ignore", False),
+            ("python3 -u -c x", False),
+            ("python3 2>/dev/null", True),
+            ("python3 2> /dev/null", True),
+            ("python3 >&2", True),
+            ("python3 >&-", True),
+            ("python3 >", True),
+            ("python3 <<< x", True),
+            ("python3 - <<< x", True),
+            ("python3<<<x", True),
+            ("python3 script.py <<< x", False),
+            ("python3 2> log x.py", False),
+            ("python3.12", True),
+            ("python2.7 -", True),
+            ("/usr/bin/python3", True),
+            ("PYTHON3", True),
+            ("python3.x", False),
+            ("python3.", False),
+            ("python33", False),
+            ("python3-config", False),
+            ("pythonx", False),
+            ("perl", True),
+            ("perl -w -T", True),
+            ("perl -e 1", False),
+            ("perl -E 1", False),
+            ("perl -pe 1", False),
+            ("perl x.pl", False),
+            ("ruby", True),
+            ("ruby -w -", True),
+            ("ruby -e 1", False),
+            ("node", True),
+            ("node --no-warnings -", True),
+            ("node -e 1", False),
+            ("node -p 1", False),
+            ("node x.js", False),
+            ("php", True),
+            ("php -n -q", True),
+            ("php --", True),
+            ("php -n --", True),
+            ("php -", False),
+            ("python3 --", False),
+            ("python3 <<< $(curl -s x)", True),
+            ("python3 <<<$(curl -s x)", True),
+            ("python3<<<$(curl -s x)", True),
+            ("python3 script.py <<< $(curl -s x)", False),
+            ("python3.14t", True),
+            ("php -r 1", False),
+            ("php x.php", False),
+            ("bash", False),  # a shell is decided by name in the rules, not here
+            ("sh -s --", False),
+            ("jq .x", False),
+            ("python3 -- x", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, reads_program_from_stdin(tokens_from_shell_segment(text)))
+
     def test_closers_and_bare_keywords_are_not_commands(self) -> None:
         for text in ("}", ")", "fi", "done", "esac", "then", "else", "do", "if", "fi }", "build() {"):
             with self.subTest(text=text):
@@ -612,6 +756,19 @@ class CommandStartPerformanceTests(unittest.TestCase):
                 start = time.perf_counter()
                 pipeline_feeds(line, producer, consumer)
                 self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
+
+    def test_long_argument_lists_of_an_interpreter_are_linear(self) -> None:
+        for text, expected in (
+            ("python3 " + "-u " * 200_000 + "x", False),
+            ("python3 " + "2>/dev/null " * 200_000 + "x", False),
+            ("python3 " + "> " * 200_000 + "x", False),
+            ("python3 " + "-u " * 200_000, True),
+            ("python3 " + "9" * 200_000 + ">" + "y" * 200_000, True),
+        ):
+            tokens = tokens_from_shell_segment(text)
+            started = time.perf_counter()
+            self.assertEqual(expected, reads_program_from_stdin(tokens))
+            self.assertLess(time.perf_counter() - started, 1.0)
 
     def test_long_wrapper_chains_are_linear(self) -> None:
         for chain in ("nohup ", "exec -a x ", "nice -n 5 ", "timeout -k 1 5 ", "setsid -f "):
