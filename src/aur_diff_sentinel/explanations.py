@@ -129,6 +129,19 @@ EXPLANATIONS: dict[str, Explanation] = {
         inspect="Work out by hand the entries the word expands to and check every source among them.",
         summary="array brace expansion too large",
     ),
+    "array-syntax-unsupported": Explanation(
+        what=(
+            "A source, checksum or dependency array is written with syntax the tool does not interpret: a brace "
+            "expansion, $'...' or $\"...\", a command substitution, an assignment inside a command line or by subscript, "
+            "a source name cut by :: inside an expansion, or an architecture suffix that is not in lowercase."
+        ),
+        why=(
+            "Bash gives such a spelling a meaning that is not in the text, so the sources, checksums or dependencies "
+            "the array holds cannot be told from the PKGBUILD alone; an unusual spelling can also be used to hide one."
+        ),
+        inspect="Work out by hand what Bash assigns to the array and check every source and checksum it holds.",
+        summary="array syntax not interpreted",
+    ),
     "array-assigned-indirectly": Explanation(
         what=(
             "A line may assign or unset a source, checksum or dependency array through a command such as read, printf -v, "

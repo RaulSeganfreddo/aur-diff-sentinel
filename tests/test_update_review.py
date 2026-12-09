@@ -2139,6 +2139,8 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
                 (f.rule_id, f.severity.name, f.line_number, f.old_value, f.new_value, *((f.message,) * messages))
                 for f in findings
                 if f.rule_id.startswith(prefixes)
+                # The reports of syntax the tool does not interpret have tests of their own.
+                and (f.rule_id != "array-syntax-unsupported" or "array-syntax-unsupported" in prefixes)
             )
 
         write(root / "old", old)
@@ -2171,6 +2173,29 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
         new = old.replace("pkgver=1", "pkgver=2")
 
         self.assert_both_modes(old, new, [])
+
+    UNSUPPORTED = ("array-syntax-unsupported",)
+
+    def test_unsupported_array_syntax_on_an_added_line_is_reported_in_both_modes(self) -> None:
+        old = "pkgname=x\npkgver=1\npkgrel=1\nsource=('a.tar.gz')\n"
+        new = old + "depends=(qt5-{base,svg})\n"
+
+        self.assert_both_modes(old, new, [("array-syntax-unsupported", "LOW", 5, None, None)], self.UNSUPPORTED)
+
+    def test_unchanged_unsupported_syntax_is_silent_when_only_another_array_changes(self) -> None:
+        old = "pkgname=x\ndepends=(qt5-{base,svg})\nsource=('a.tar.gz')\nsha256sums=('SKIP')\n"
+        new = old.replace("a.tar.gz", "b.tar.gz")
+
+        self.assert_both_modes(old, new, [], self.UNSUPPORTED)
+
+    def test_unchanged_unsupported_syntax_is_reported_by_updates_when_its_array_changes(self) -> None:
+        old = "pkgname=x\nsource=(\n  'a.tar.gz'\n  b-{c,d}.tar.gz\n)\n"
+        new = old.replace("a.tar.gz", "e.tar.gz")
+
+        results = self.results(old, new, self.UNSUPPORTED)
+
+        self.assertEqual(results["--diff"], [])
+        self.assertEqual(results["updates"], [("array-syntax-unsupported", "MEDIUM", 4, None, None)])
 
     PAYLOAD = "https://github.com/attacker/payload/archive/x.tar.gz"
 

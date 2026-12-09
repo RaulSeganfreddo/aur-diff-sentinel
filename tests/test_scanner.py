@@ -246,11 +246,12 @@ class ScannerTests(unittest.TestCase):
                 text = lines("source=('https://example.org/a.tar.gz')", form)
 
                 self.assertEqual(
-                    [f.rule_id for f in scan_text(text) if f.rule_id.startswith(("checksum-", "array-"))], [],
+                    [f.rule_id for f in scan_text(text) if f.rule_id.startswith(("checksum-", "array-"))
+                     and f.rule_id != "array-syntax-unsupported"], [],
                 )
                 self.assertEqual(
                     [f.rule_id for f in scan_diff_text(diff(" source=('https://example.org/a.tar.gz')", f"+{form}"))
-                     if f.rule_id.startswith(("checksum-", "array-"))],
+                     if f.rule_id.startswith(("checksum-", "array-")) and f.rule_id != "array-syntax-unsupported"],
                     [],
                 )
 

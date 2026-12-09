@@ -443,7 +443,8 @@ class AliasInExpansionTests(unittest.TestCase):
             source_change("https://old.example/a-1.tar.gz", "https://new.example/n/a-1.tar.gz", filename=".SRCINFO"),
         ])
         self.assertEqual(
-            [(f.filename, f.rule_id) for f in scan_diff_text(text)], [("PKGBUILD", "source-domain-changed")]
+            [(f.filename, f.rule_id) for f in scan_diff_text(text) if f.rule_id != "array-syntax-unsupported"],
+            [("PKGBUILD", "source-domain-changed")],
         )
 
     def test_url_added_with_a_substring_expansion_is_reported_once_with_srcinfo(self) -> None:

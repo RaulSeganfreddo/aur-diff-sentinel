@@ -17,6 +17,10 @@ from aur_diff_sentinel.source_lines import (
     source_lines_from_text,
 )
 from aur_diff_sentinel.unified_diff import iter_diff_files
+from aur_diff_sentinel.unsupported_arrays import (
+    unsupported_array_findings,
+    unsupported_array_findings_in_diff,
+)
 
 
 def scan_lines(
@@ -160,6 +164,7 @@ def scan_text(
         findings.extend(sequence_findings(lines))
         findings.extend(analyze_pkgbuild_checksums(text, filename=filename))
         findings.extend(analyze_array_subscripts(text, filename=filename))
+        findings.extend(unsupported_array_findings(text, filename=filename))
         findings = with_composite_findings(findings, filenames=(filename,))
     return _sort_findings(findings)
 
@@ -226,6 +231,7 @@ def scan_diff_text(
     ]
     findings = [*filtered_line_findings, *diff_findings]
     if include_contextual:
+        findings.extend(unsupported_array_findings_in_diff(text, new_texts=new_texts))
         findings = with_composite_findings(
             findings,
             filenames=(file.filename for file in iter_diff_files(text)),
