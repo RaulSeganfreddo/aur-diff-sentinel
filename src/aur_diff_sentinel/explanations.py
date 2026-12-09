@@ -101,7 +101,7 @@ EXPLANATIONS: dict[str, Explanation] = {
     "writes-outside-pkgdir": Explanation(
         what="A command may write files outside the $pkgdir staging directory.",
         why="Package files should be staged under $pkgdir so makepkg can track and package them correctly.",
-        inspect="Verify that all file writes target $pkgdir-based paths, not live-system paths like /usr or /etc.",
+        inspect="Verify that all file writes target $pkgdir-based paths, not live-system paths like /usr or /etc, or the home directory (~/.ssh, ~/.bashrc).",
         summary="write outside pkgdir",
     ),
     # -- pkgbuild_analysis.py --

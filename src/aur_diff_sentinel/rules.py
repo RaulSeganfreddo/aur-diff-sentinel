@@ -25,6 +25,28 @@ from aur_diff_sentinel.shell_analysis import (
 
 SCRIPTLET_CONTEXTS = {"scriptlet", "hook"}
 SENSITIVE_PATH_PREFIXES = ("/usr", "/etc", "/var", "/home", "/root")
+HOME_PREFIXES = ("~", "$HOME", "${HOME}")
+# Places in the builder's home that persist code or credentials.
+SENSITIVE_HOME_TARGETS = (
+    ".ssh",
+    ".gnupg",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".xprofile",
+    ".xinitrc",
+    ".config/fish",
+    ".config/environment.d",
+    ".config/autostart",
+    ".config/systemd/user",
+)
 SUBSTITUTION_EXECUTORS = SHELL_INTERPRETERS | {"eval", "source", "."}
 
 HOOK_EXEC_RE = re.compile(r"^\s*Exec\s*=", re.IGNORECASE)
@@ -32,6 +54,11 @@ HOOK_EXEC_RE = re.compile(r"^\s*Exec\s*=", re.IGNORECASE)
 REDIRECT_TO_SENSITIVE_PATH_RE = re.compile(
     r"(>|>>)\s*['\"]?(/usr|/etc|/var|/home|/root)(/|\b)",
     re.IGNORECASE,
+)
+REDIRECT_TO_SENSITIVE_HOME_RE = re.compile(
+    r">[>|&]?\s*['\"]?(?:" + "|".join(re.escape(prefix) for prefix in HOME_PREFIXES) + r")/"
+    r"(?:" + "|".join(re.escape(target) for target in SENSITIVE_HOME_TARGETS) + r")"
+    r"(?:[/'\"\s;&|)]|$)",
 )
 SYMBOLIC_CHMOD_CLAUSE_RE = re.compile(r"^[ugoa]*([+=-])([ugoxXrwst]+)$")
 
@@ -233,14 +260,22 @@ def _is_sensitive_path(token: str) -> bool:
     return any(
         token == prefix or token.startswith(f"{prefix}/")
         for prefix in SENSITIVE_PATH_PREFIXES
-    )
+    ) or _is_sensitive_home_path(token)
+
+
+def _is_sensitive_home_path(token: str) -> bool:
+    for prefix in HOME_PREFIXES:
+        if token.startswith(f"{prefix}/"):
+            rest = token[len(prefix) + 1:]
+            return any(rest == target or rest.startswith(f"{target}/") for target in SENSITIVE_HOME_TARGETS)
+    return False
 
 
 def _writes_outside_pkgdir(line: SourceLine) -> bool:
     if line.execution_context != "build":
         return False
 
-    if REDIRECT_TO_SENSITIVE_PATH_RE.search(line.content):
+    if REDIRECT_TO_SENSITIVE_PATH_RE.search(line.content) or REDIRECT_TO_SENSITIVE_HOME_RE.search(line.content):
         return True
 
     return any(_command_writes_outside_pkgdir(tokens) for tokens in shell_commands(line.content))

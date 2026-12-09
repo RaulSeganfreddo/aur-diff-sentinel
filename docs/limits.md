@@ -23,6 +23,16 @@ analysis. Manual review is still required.
   given a program (`-c`, `-e`, `-m`, a script path) or an option the tool does not list
   is read as taking data, and `python3 -c "$(curl …)"` or `python3 <(curl …)` are not
   followed.
+- Writes into the home directory are reported only for `~/`, `$HOME/` and `${HOME}/` followed by
+  `.ssh`, `.gnupg`, a shell or X startup file (`.bashrc`, `.profile`, `.zshrc`, `.xprofile`, …),
+  `.config/fish`, `.config/environment.d`, `.config/autostart` or `.config/systemd/user`,
+  through `install`, `cp`, `mv`, `mkdir`, `touch`, `chmod`, `chown` and `>`/`>>`. Paths are read
+  as written: `HOME` reassigned earlier in the file, doubled slashes, `.` or `..` segments,
+  `~user`, `$XDG_CONFIG_HOME`, and a `cd` into the directory first are not resolved, and a
+  quoted `"~/…"` is reported even though Bash does not expand it. Other writers (`tee`, `ln`,
+  `sed -i`, `dd`, `curl -o`), `cp -t DIR`, and a command whose last word is a redirection
+  (`cp x ~/.bashrc 2>/dev/null`) are not followed; the last two also apply to `/etc` and
+  `/usr`.
 - In `--diff` mode, function context comes only from the lines inside each hunk;
   `updates` uses the full candidate file.
 - In `--diff` mode, a value inside a long multi-line array whose opening line is

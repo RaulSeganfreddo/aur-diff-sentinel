@@ -8,7 +8,7 @@ from pathlib import Path
 from aur_diff_sentinel.cache import AurCache
 from aur_diff_sentinel.models import Severity
 from aur_diff_sentinel.provider import AurUpdate
-from aur_diff_sentinel.rules import RULES
+from aur_diff_sentinel.rules import REDIRECT_TO_SENSITIVE_HOME_RE, RULES
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.shell_analysis import (
     COMMAND_START,
@@ -143,12 +143,41 @@ A5_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     (f"x=$(curl -s {URL} | python3)", "build", CURL_BASH, set()),
 ]
 
+# Plan rows 22-23 (writes to sensitive places in the builder's home) and variants.
+WRITE = {"writes-outside-pkgdir"}
+A6_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
+    ('echo "ssh-rsa AAA" >> ~/.ssh/authorized_keys', "package", WRITE, set()),
+    ('cp x "$HOME/.bashrc"', "package", WRITE, set()),
+    ('echo x >> "${HOME}/.zshrc"', "build", WRITE, set()),
+    ("echo x > $HOME/.profile", "build", WRITE, set()),
+    ("echo x >>~/.bash_profile", "build", WRITE, set()),
+    ('install -Dm644 x "${HOME}/.config/autostart/x.desktop"', "package", WRITE, set()),
+    ("mkdir -p ~/.config/systemd/user", "build", WRITE, set()),
+    ("mv x ~/.gnupg/x", "build", WRITE, set()),
+    ("chmod 600 ~/.ssh/id_rsa", "package", WRITE, set()),
+    ("touch ~/.ssh", "build", WRITE, set()),
+    ("sudo cp x ~/.ssh/x", "build", WRITE, set()),
+    ("cd src && cp x ~/.bashrc", "build", WRITE, set()),
+    ("cp x $HOME/.ssh/x", "package_foo", WRITE, set()),
+    ("echo x >> ~/.gnupg/x", "build", WRITE, set()),
+    ("echo x > ${HOME}/.config/autostart/x.desktop", "build", WRITE, set()),
+    ("echo x >| ~/.bashrc", "build", WRITE, set()),
+    ("echo x >> ~/.ssh; true", "build", WRITE, set()),
+    ("(echo x >> ~/.ssh)", "build", WRITE, set()),
+    ("touch ~/.config/autostart", "build", WRITE, set()),
+    ("chmod 600 x ~/.ssh/y", "build", WRITE, set()),
+    ("chown u:g ~/.ssh/y", "build", WRITE, set()),
+    ("echo x >> ~/.zlogout", "build", WRITE, set()),
+    ("echo x >> ~/.config/environment.d/x.conf", "build", WRITE, set()),
+]
+
 POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     *PLAN_ROWS,
     *A2_ROWS,
     *A3_ROWS,
     *A4_ROWS,
     *A5_ROWS,
+    *A6_ROWS,
     # Groups as producers or consumers, nested, with a glued closing paren.
     (f"(curl -s {URL} | bash)", "build", CURL_BASH, set()),
     ("(curl) | bash", "build", {"curl-pipe-shell"}, set()),
@@ -314,6 +343,29 @@ FALSE_POSITIVE_ROWS: list[tuple[str, str | None, set[str]]] = [
     ('install -Dm755 x "$pkgdir/usr/bin/x"', "package_foo", {"writes-outside-pkgdir", "network-in-build"}),
     ("git describe --long --tags | sed 's/-/./g'", "pkgver", {"network-in-build", "curl-pipe-shell"}),
     ("gpg --verify x.sig x", "verify", {"network-in-build"}),
+    # Home directory: only the sensitive targets count, and only when they are the destination.
+    ('mkdir -p "$HOME/.cache/go-build"', "build", WRITE),
+    ("cp x ~/.cache/x", "package", WRITE),
+    ("echo x >> ~/.config/app.conf", "package", WRITE),
+    ('install -Dm644 x "$HOME/.local/share/x"', "build", WRITE),
+    ('export HOME="$srcdir/home"', "build", WRITE),
+    ('echo x >> "$HOME_DIR/.bashrc"', "build", WRITE),
+    ('cp x "$HOMEDIR/.ssh/x"', "build", WRITE),
+    ('cp x "${HOME}x/.ssh/y"', "build", WRITE),
+    ("cp x ~/.sshkeys/x", "build", WRITE),
+    ("echo x >> ~/.sshkeys", "build", WRITE),
+    ('cp x "$pkgdir$HOME/.bashrc"', "package", WRITE),
+    ('echo x >> "$pkgdir$HOME/.bashrc"', "package", WRITE),
+    ("cp ~/.bashrc x", "build", WRITE),
+    ('echo "see ~/.ssh/config"', "build", WRITE),
+    ("# cp x ~/.bashrc", "build", WRITE),
+    ("cp x ~/.bashrc.bak", "build", WRITE),
+    ("cp x ~/.profile.d/x", "build", WRITE),
+    ("cp x ~/.zshrc.d/x", "build", WRITE),
+    ("echo x >> ~/.bashrc.bak", "build", WRITE),
+    ("mkdir -p ~/.config/systemd", "build", WRITE),
+    ("echo x >> ~/.bashrc", "post_install", WRITE),
+    ("echo x >> ~/.bashrc", None, WRITE),
 ]
 
 
@@ -337,7 +389,7 @@ class CommandPositionTests(unittest.TestCase):
                 self.assertFalse(forbidden & rule_ids(_text(line, function)))
 
     def test_added_lines_in_a_diff_are_detected(self) -> None:
-        rows = [row for row in (*PLAN_ROWS, *A2_ROWS, *A5_ROWS) if row[1] == "build"]
+        rows = [row for row in (*PLAN_ROWS, *A2_ROWS, *A5_ROWS, *A6_ROWS) if row[1] == "build"]
         for line, _function, expected, _forbidden in rows:
             diff = (
                 "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n"
@@ -755,6 +807,13 @@ class CommandStartPerformanceTests(unittest.TestCase):
             with self.subTest(prefix=line[:8]):
                 start = time.perf_counter()
                 pipeline_feeds(line, producer, consumer)
+                self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
+
+    def test_home_redirection_pattern_is_linear(self) -> None:
+        for line in ("> " * 200_000 + "x", ">" * 200_000, "> " + " " * 200_000 + "x", ">> '" * 100_000):
+            with self.subTest(prefix=line[:8]):
+                start = time.perf_counter()
+                REDIRECT_TO_SENSITIVE_HOME_RE.search(line)
                 self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
 
     def test_long_argument_lists_of_an_interpreter_are_linear(self) -> None:
