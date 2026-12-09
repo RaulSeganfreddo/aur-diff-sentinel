@@ -30,9 +30,11 @@ analysis. Manual review is still required.
   as written: `HOME` reassigned earlier in the file, doubled slashes, `.` or `..` segments,
   `~user`, `$XDG_CONFIG_HOME`, and a `cd` into the directory first are not resolved, and a
   quoted `"~/…"` is reported even though Bash does not expand it. Other writers (`tee`, `ln`,
-  `sed -i`, `dd`, `curl -o`), `cp -t DIR`, and a command whose last word is a redirection
-  (`cp x ~/.bashrc 2>/dev/null`) are not followed; the last two also apply to `/etc` and
-  `/usr`.
+  `sed -i`, `dd`, `curl -o`) are not followed. For `install`, `cp` and `mv` the destination
+  is the last word once the redirections and `&` at the end of the command (`2>/dev/null`,
+  `> f`) are dropped. `-t DIR` and `--target-directory DIR` are not read (the last word stays the
+  destination, so `cp -t "$pkgdir/etc" /etc/x` is reported), and neither is a `&` glued to the last
+  word.
 - In `--diff` mode, function context comes only from the lines inside each hunk;
   `updates` uses the full candidate file.
 - In `--diff` mode, a value inside a long multi-line array whose opening line is

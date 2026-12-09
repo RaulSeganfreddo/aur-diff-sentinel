@@ -574,6 +574,33 @@ def reads_program_from_stdin(tokens: list[str]) -> bool:
     return True
 
 
+def without_trailing_redirections(tokens: list[str], keep: Callable[[str], bool]) -> list[str]:
+    """Return ``tokens`` without the redirection words and ``&`` at their end.
+
+    ``2>/dev/null`` and ``&>f`` are one token; ``>`` followed by a word takes the
+    word with it. ``shlex`` has already removed the quotes, so ``'>'`` is
+    indistinguishable from ``>``: a word for which ``keep`` is true is therefore
+    never dropped with its operator, which keeps a real destination visible.
+    Only the end of the command is trimmed.
+    """
+    end = len(tokens)
+    while end > 1:
+        token = tokens[end - 1]
+        if token == "&":
+            end -= 1
+            continue
+        redirection = _REDIRECTION_TOKEN_RE.fullmatch(token)
+        if redirection is not None and redirection.group(2):
+            end -= 1
+            continue
+        before = _REDIRECTION_TOKEN_RE.fullmatch(tokens[end - 2]) if end > 2 else None
+        if before is not None and not before.group(2) and not keep(token):
+            end -= 2
+            continue
+        break
+    return tokens[:end]
+
+
 def _shell_c_payload(tokens: list[str]) -> str | None:
     if command_name(tokens[0]) not in SHELL_INTERPRETERS:
         return None

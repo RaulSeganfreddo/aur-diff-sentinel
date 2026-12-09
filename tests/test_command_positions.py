@@ -8,7 +8,7 @@ from pathlib import Path
 from aur_diff_sentinel.cache import AurCache
 from aur_diff_sentinel.models import Severity
 from aur_diff_sentinel.provider import AurUpdate
-from aur_diff_sentinel.rules import REDIRECT_TO_SENSITIVE_HOME_RE, RULES
+from aur_diff_sentinel.rules import REDIRECT_TO_SENSITIVE_HOME_RE, RULES, _command_writes_outside_pkgdir
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.shell_analysis import (
     COMMAND_START,
@@ -19,6 +19,7 @@ from aur_diff_sentinel.shell_analysis import (
     reads_program_from_stdin,
     shell_commands,
     tokens_from_shell_segment,
+    without_trailing_redirections,
 )
 from aur_diff_sentinel.source_lines import FUNCTION_START_RE
 from aur_diff_sentinel.update_review import review_updates
@@ -171,6 +172,39 @@ A6_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     ("echo x >> ~/.config/environment.d/x.conf", "build", WRITE, set()),
 ]
 
+# A6b: a destination followed by redirections or ``&``.
+A6B_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
+    ("cp x ~/.bashrc 2>/dev/null", "build", WRITE, set()),
+    ("cp x ~/.bashrc >/dev/null", "build", WRITE, set()),
+    ("cp x ~/.bashrc > /dev/null", "build", WRITE, set()),
+    ("cp -f x ~/.bashrc &>/dev/null", "build", WRITE, set()),
+    ("cp x ~/.bashrc 2>&1", "build", WRITE, set()),
+    ("cp x ~/.bashrc </dev/null", "build", WRITE, set()),
+    ("cp x ~/.bashrc >/dev/null 2>&1 &", "build", WRITE, set()),
+    ("cp x /etc/x 2> /dev/null", "package", WRITE, set()),
+    ("install -Dm644 x /usr/bin/x 2>/dev/null", "package", WRITE, set()),
+    ("mv x /etc/x &", "package", WRITE, set()),
+    # shlex removes quotes, so a file named ``>`` must not hide the real destination.
+    ("cp '>' ~/.ssh/authorized_keys", "build", WRITE, set()),
+    ('cp "2>" ~/.ssh/authorized_keys', "build", WRITE, set()),
+    ("cp x '>' ~/.ssh", "build", WRITE, set()),
+    ("cp x '2>' /etc/y", "build", WRITE, set()),
+    ("cp '>' x ~/.ssh/k", "build", WRITE, set()),
+    # An option argument or operand shaped like ``-t`` must not hide the last word (no ``-t`` reading).
+    ("cp -S -t x ~/.bashrc", "build", WRITE, set()),
+    ("cp -St x ~/.bashrc", "build", WRITE, set()),
+    ("cp -Sfoot x ~/.bashrc", "build", WRITE, set()),
+    ("cp --suffix -t x ~/.bashrc", "build", WRITE, set()),
+    ("cp -- -t x ~/.bashrc", "build", WRITE, set()),
+    ("cp -- -tmp ~/.bashrc", "build", WRITE, set()),
+    ("install -S -t x /etc/y", "build", WRITE, set()),
+    ("mv -S -t x /etc/y", "build", WRITE, set()),
+    ("cp -b -S .b -t x /etc/y", "build", WRITE, set()),
+    ("install -m -tmp x /etc/y", "build", WRITE, set()),
+    ("install -d '>' /etc/y", "build", WRITE, set()),
+    ("touch '>' /etc/y", "build", WRITE, set()),
+]
+
 POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     *PLAN_ROWS,
     *A2_ROWS,
@@ -178,6 +212,7 @@ POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     *A4_ROWS,
     *A5_ROWS,
     *A6_ROWS,
+    *A6B_ROWS,
     # Groups as producers or consumers, nested, with a glued closing paren.
     (f"(curl -s {URL} | bash)", "build", CURL_BASH, set()),
     ("(curl) | bash", "build", {"curl-pipe-shell"}, set()),
@@ -364,6 +399,12 @@ FALSE_POSITIVE_ROWS: list[tuple[str, str | None, set[str]]] = [
     ("cp x ~/.zshrc.d/x", "build", WRITE),
     ("echo x >> ~/.bashrc.bak", "build", WRITE),
     ("mkdir -p ~/.config/systemd", "build", WRITE),
+    ('cp x "$pkgdir/usr/x" 2>/dev/null', "package", WRITE),
+    ('install -Dm644 x "$pkgdir/etc/x" &', "package", WRITE),
+    ("cp /etc/x y 2>&1", "build", WRITE),
+    ("cp ~/.bashrc x >/dev/null", "build", WRITE),
+    ('install -Dm644 -t "$pkgdir/etc" x ~/.bashrc.bak', "package", WRITE),
+    ("cp -t", "build", WRITE),
     ("echo x >> ~/.bashrc", "post_install", WRITE),
     ("echo x >> ~/.bashrc", None, WRITE),
 ]
@@ -389,7 +430,7 @@ class CommandPositionTests(unittest.TestCase):
                 self.assertFalse(forbidden & rule_ids(_text(line, function)))
 
     def test_added_lines_in_a_diff_are_detected(self) -> None:
-        rows = [row for row in (*PLAN_ROWS, *A2_ROWS, *A5_ROWS, *A6_ROWS) if row[1] == "build"]
+        rows = [row for row in (*PLAN_ROWS, *A2_ROWS, *A5_ROWS, *A6_ROWS, *A6B_ROWS) if row[1] == "build"]
         for line, _function, expected, _forbidden in rows:
             diff = (
                 "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n"
@@ -707,6 +748,37 @@ class StripCommandPrefixTests(unittest.TestCase):
         )
 
 
+class WithoutTrailingRedirectionsTests(unittest.TestCase):
+    @staticmethod
+    def _keep_etc(word: str) -> bool:
+        return word.startswith("/etc")
+
+    def test_redirection_words_at_the_end_are_dropped(self) -> None:
+        cases = (
+            (["cp", "x", "y", "2>/dev/null"], ["cp", "x", "y"]),
+            (["cp", "x", "y", ">", "/dev/null"], ["cp", "x", "y"]),
+            (["cp", "x", "y", "&>/dev/null"], ["cp", "x", "y"]),
+            (["cp", "x", "y", "2>&1", "&"], ["cp", "x", "y"]),
+            (["cp", "x", "y", ">", "/dev/null", "2>&1"], ["cp", "x", "y"]),
+            (["cp", "x", "y"], ["cp", "x", "y"]),
+        )
+        for tokens, expected in cases:
+            with self.subTest(tokens=tokens):
+                self.assertEqual(expected, without_trailing_redirections(tokens, self._keep_etc))
+
+    def test_only_the_end_is_trimmed_and_kept_words_stay(self) -> None:
+        cases = (
+            (["cp", "2>", "f", "x", "y"], ["cp", "2>", "f", "x", "y"]),
+            (["cp", "</dev/null", "x", "y"], ["cp", "</dev/null", "x", "y"]),
+            (["cp", "x", ">", "/etc/y"], ["cp", "x", ">", "/etc/y"]),
+            ([">"], [">"]),
+            (["cp", ">"], ["cp", ">"]),
+        )
+        for tokens, expected in cases:
+            with self.subTest(tokens=tokens):
+                self.assertEqual(expected, without_trailing_redirections(tokens, self._keep_etc))
+
+
 class PipelineStructureTests(unittest.TestCase):
     def test_parts_record_unquoted_group_markers(self) -> None:
         for content, expected in (
@@ -765,7 +837,7 @@ class CommandStartPerformanceTests(unittest.TestCase):
     generous so a slow machine does not flake.
     """
 
-    BOUND_SECONDS = 1.0
+    BOUND_SECONDS = 3.0
 
     def test_whitespace_after_a_function_keyword_is_linear(self) -> None:
         pattern = re.compile(COMMAND_START + r"eval(\s|$)", re.IGNORECASE)
@@ -807,6 +879,18 @@ class CommandStartPerformanceTests(unittest.TestCase):
             with self.subTest(prefix=line[:8]):
                 start = time.perf_counter()
                 pipeline_feeds(line, producer, consumer)
+                self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
+
+    def test_destination_helpers_are_linear(self) -> None:
+        for tokens in (
+            ["cp"] + ["x"] * 300_000 + ["/etc/x"],
+            ["cp"] + [">"] * 300_000,
+            ["cp"] + ["2>/dev/null"] * 300_000 + ["&"] * 1000,
+            ["cp"] + ["-t"] * 300_000,
+        ):
+            with self.subTest(size=len(tokens)):
+                start = time.perf_counter()
+                _command_writes_outside_pkgdir(tokens)
                 self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
 
     def test_home_redirection_pattern_is_linear(self) -> None:

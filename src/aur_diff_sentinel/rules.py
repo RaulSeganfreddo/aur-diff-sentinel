@@ -20,6 +20,7 @@ from aur_diff_sentinel.shell_analysis import (
     shell_commands,
     shell_segments,
     tokens_from_shell_segment,
+    without_trailing_redirections,
 )
 
 
@@ -287,6 +288,7 @@ def _command_writes_outside_pkgdir(tokens: list[str]) -> bool:
         return False
 
     if command in {"install", "cp", "mv"}:
+        tokens = without_trailing_redirections(tokens, _is_sensitive_path)
         return len(tokens) > 1 and _is_sensitive_path(tokens[-1])
 
     operands = [token for token in tokens[1:] if not token.startswith("-")]
