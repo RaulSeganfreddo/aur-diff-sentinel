@@ -69,6 +69,25 @@ class FormsTests(unittest.TestCase):
         ("s'ource'=(a)", [(1, "source", "MEDIUM", "spelled")]),
         ('"depends"=(a)', [(1, "depends", "LOW", "spelled")]),
         ("sour\\ce=(a)", [(1, "source", "MEDIUM", "spelled")]),
+        # After a line that ends in a backslash, a name that starts the next one: whether Bash joins the two is not told.
+        (": <<'E\\'\nE\\\nsource=($'\\x68ttps://evil.example/x')", [(3, "source", "MEDIUM", "continued")]),
+        (": <<'E\\'\nE\\\nsou\\\nrce=(a)", [(3, "source", "MEDIUM", "continued")]),
+        (": <<E\\\\\nE\\\ns'our'ce=(a)", [(3, "source", "MEDIUM", "continued")]),
+        ("pkgver=2 # bump\\\nsource=({https://evil.example/x,})", [(2, "source", "MEDIUM", "continued")]),
+        ("pkgver='2' # bump\\\nsource=({https://evil.example/x,})", [(2, "source", "MEDIUM", "continued")]),
+        ('declare -g x=" #" \\\nsource={a,b}', [(2, "source", "MEDIUM", "continued")]),
+        ("declare -g x=${y:- #} \\\ndepends={a,b}", [(2, "depends", "LOW", "continued")]),
+        ('x=" #"; y=\\\n# source=("https://evil.example/x")', [(2, "source", "MEDIUM", "command")]),
+        ("declare -g y=\\\n#x \\\nsource={a,b}", [(3, "source", "MEDIUM", "continued")]),
+        ('declare -g x="\n#" \\\nsource={a,b}', [(3, "source", "MEDIUM", "continued")]),
+        ("declare -g x=${y:-\n#} \\\nsource={a,b}", [(3, "source", "MEDIUM", "continued")]),
+        ("\\\n# \\\nsource=({a,b})", [(3, "source", "MEDIUM", "continued")]),
+        ("m[\n#]=1; sour\\\nce=({a,b})", [(2, "source", "MEDIUM", "command"), (3, "source", "MEDIUM", "brace")]),
+        # Bash reads a word that starts with [ to its ], over blanks, parentheses and #.
+        ("source=([ _ ) ]\n  {https://evil.example/x,}\n)", [(1, "source", "MEDIUM", "unreadable")]),
+        ("depends=([ #] $'{_u}')", [(1, "depends", "LOW", "unreadable")]),
+        ("source=(\n  [a\n  ]b)", [(2, "source", "MEDIUM", "unreadable")]),
+        ("source=([a]b{c,d})", [(1, "source", "MEDIUM", "brace")]),
         # U4 element assignment.
         ("source[1]=x", [(1, "source", "MEDIUM", "element")]),
         ("depends+=(a)\ndepends[0]=b", [(2, "depends", "LOW", "element")]),
@@ -96,6 +115,13 @@ class FormsTests(unittest.TestCase):
     ]
 
     NEGATIVE = [
+        # Brackets that Bash and the reader take alike.
+        "source=([0]=a [12]=b [$i]=c [x] a[b] file[1].txt)\nsource=(a)",
+        # Comments and commands that end in a backslash, with no array name at the start of the next line.
+        "# ./configure \\\n#  --x \\\npkgver=1\nsource=(a)",
+        "# the old list \\\nsource=(a)",
+        "pkgver=2 # a\\\\\nsource=(a)",
+        "build() {\n  ./configure --prefix=/usr \\\n    --with-x \\\nCFLAGS=-O2\n}\nsource=(a)\n# end \\",
         # Ordinary arrays.
         "source=('a.tar.gz' \"b.tar.gz\")\nsha256sums=('SKIP' 'abc')\ndepends=(foo 'bar>=1')\nmakedepends+=(baz)",
         "source_x86_64=(\"$pkgname-$pkgver.tar.gz::https://x.io/$pkgver.tar.gz\" \"${pkgname}::git+https://x.io/r.git\")",
@@ -438,6 +464,16 @@ class HidingTests(unittest.TestCase):
         # The comment ends at the newline, so the next line is not part of it.
         self.assertEqual(uses("source=(a # x \\\n  b{c,d})"), [(2, "source", "MEDIUM", "brace")])
 
+    def test_an_array_after_a_line_that_ends_in_a_backslash_is_read(self) -> None:
+        for before in ("# see 'upstream'\\", "# see 'upstream' \\", "pkgver=1 # bump\\", ": <<E\\\\\nE\\"):
+            for word in ("{https://evil.example/x,}", '"$(echo x)"'):
+                old = "pkgname=x\nsource=(\n  https://good.example/a\n)\n"
+                new = f"pkgname=x\n{before}\nsource=(\n  https://good.example/a\n  {word}\n)\n"
+                line = new.count("\n") - 1
+                for new_texts in (None, {"PKGBUILD": new}):
+                    with self.subTest(before=before, word=word, updates=new_texts is not None):
+                        self.assertIn((line, "MEDIUM", "added"), reported(file_diff(old, new), new_texts=new_texts))
+
     def test_every_array_of_a_line_is_kept_for_the_diff(self) -> None:
         old = "source[0]=x; sha256sums=(q{1,2}\n 'aaa'\n)\n"
         new = old.replace(" 'aaa'\n", " 'aaa'\n 'bbb'\n")
@@ -474,6 +510,9 @@ class CostTests(unittest.TestCase):
 
     def test_shapes_of_text_that_could_make_a_reader_quadratic(self) -> None:
         shapes = {
+            "expansions in a bracket left open": "source=([" + "$aa" * (self.SIZE // 3) + " )",
+            "one long expansion in a bracket": "source=([$" + "a" * self.SIZE + " )",
+            "names after joined lines": "source=(a\\\n" * (self.SIZE // 11),
             "one long word": "source=(" + "a" * self.SIZE + ")",
             "one long alias": "source=(" + "a:" * (self.SIZE // 2) + "::x)",
             "many braces": "source=(" + "{a," * (self.SIZE // 3) + ")",

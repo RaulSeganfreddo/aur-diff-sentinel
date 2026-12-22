@@ -48,13 +48,18 @@ analysis. Manual review is still required.
   backslashes removed, wherever they stand, and reads the words of each array it finds opened with
   `name=(`. It reads only plain words, quotes, comments and `${name...}` with nothing nested in it;
   any other construct (a command or process substitution, `$((...))`, a parenthesis in a word, a
+  `[` that starts a word and is no plain `[...]`, a
   `${...}` that holds a quote, brace or `$` or starts with a blank or `|` (Bash 5.3 `${ cmd; }`), `$[...]`, a `$` or
   `..` cut by a line continuation, text right after the
   closing `)`) is reported and the
   array is not read any further, as is a `name=(` found inside a quote or a word of another array. It
   reports more than Bash would assign: text such as `echo "source=x"` or a trailing comment that
-  names an array is reported. Names that brace expansion produces in `declare` arguments are left to
+  names an array is reported, and so is an array at the start of a line that follows a trailing
+  backslash, since after a comment or a here-document delimiter (`E\`) Bash does not join the two.
+  Names that brace expansion produces in `declare` arguments are left to
   `array-assigned-indirectly`, and `[i]=` words inside `name=(...)` to `array-subscript-unresolved`.
+  In `--diff` mode a word added after the point where reading stopped is not reported by this rule
+  (`updates` reports the line where it stopped).
   In `--diff` mode the words of an array that opens before the hunk are not read, so a brace
   expansion added deep inside a long array is reported only by `updates`; a diff without `+++`
   file headers is not read by this rule.

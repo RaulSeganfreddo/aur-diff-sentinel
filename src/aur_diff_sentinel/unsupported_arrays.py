@@ -27,8 +27,9 @@ HINTS = {
     "ansi": "A word of the array holds $'...' or $\"...\", which Bash decodes before it reads the entry.",
     "spelled": "The array name is written with quotes or backslashes (s'ource'=), which Bash reads as the plain name.",
     "substitution": "A word of the array holds a command substitution, so its entries are known only when the PKGBUILD runs.",
-    "unreadable": "The array holds a construct the tool does not read to its end (a nested expansion, a parenthesis in a word, an array opened inside it).",
+    "unreadable": "The array holds a construct the tool does not read to its end (a nested expansion, a parenthesis in a word, a [ that starts a word, an array opened inside it).",
     "command": "The array name is not at the start of its line: it may be assigned inside a command line.",
+    "continued": "The line before ends in a backslash, which joins the two lines or not: the array may be assigned here.",
     "element": "An element of the array is assigned by subscript.",
     "alias": "A source holds :: inside an expansion, so the name before the cut is not the text that precedes the first ::.",
     "suffix": "The architecture suffix of the array name is not in lowercase, so makepkg reads another array.",
@@ -40,9 +41,16 @@ _Flag = Callable[[int, str, str], None]
 # parentheses or a backquote. The text is read with its quotes and backslashes removed, so the spelling does not hide it.
 _USE_RE = re.compile(rf"(?<![^\s;&|()`])(?P<name>{_ARRAY_NAMES})(?P<op>\[|\+?=)")
 _QUOTING_RE = re.compile(r"[\\'\"]")
+# The same name at a known place, whatever stands before it, looked for no further than an architecture suffix takes.
+_NAME_RE = re.compile(rf"(?P<name>{_ARRAY_NAMES})(?P<op>\[|\+?=)")
+_LONGEST_NAME = 64
+_CLOSING_RE = re.compile(r"['\"`})\]]")
 _RESTART = -1
 # What a ``${...}`` that is read holds: no nesting, no quote, no substitution, up to the first ``}``.
 _SIMPLE_EXPANSION_RE = re.compile(r"[^{$`()\\'\"}]*\}")
+# A ``[...]`` at the start of an array word that Bash and the reader take alike. Bash reads any other to its ``]``
+# whatever it holds: blanks, parentheses, ``#``.
+_PLAIN_BRACKET_RE = re.compile(r"\[(?:[^\s\[\]()#'\"\\$`{<>;&|]|\$(?=\w))*\]")
 _LOST = -2
 
 
@@ -181,9 +189,15 @@ def find_unsupported_array_syntax(text: str) -> UnsupportedArrays:
     return UnsupportedArrays(found, tuple(extents))
 
 
-def _continues(line: str) -> bool:
-    """Whether Bash joins ``line`` to the next one: it ends in an odd number of backslashes and is no comment."""
-    return (len(line) - len(line.rstrip("\\"))) % 2 == 1 and not line.lstrip().startswith("#")
+def _continues(line: str, joined: bool) -> bool:
+    """Whether ``line`` is read joined to the next one: it ends in an odd number of backslashes and is no comment.
+
+    A line that starts with ``#`` is none if it is itself ``joined`` to the one before (``y=\\`` and ``#``), or if
+    it lies in a string or an expansion left open above and closes it, so one that holds a closing character is joined.
+    """
+    if (len(line) - len(line.rstrip("\\"))) % 2 == 0:
+        return False
+    return joined or not line.lstrip().startswith("#") or _CLOSING_RE.search(line) is not None
 
 
 def _read_names(lines: list[str], flag: _Flag) -> dict[int, list[_Opening]]:
@@ -193,12 +207,15 @@ def _read_names(lines: list[str], flag: _Flag) -> dict[int, list[_Opening]]:
     without its quotes and backslashes, wherever it stands: a name that is not at the
     start of its line, an element assignment, a suffix that is not in lowercase and a name spelled
     with quotes or backslashes are flagged. A ``name=(`` is an opening.
+
+    Bash does not join a line that ends in a comment, or in the delimiter of a
+    here-document (``E\\``), so a name that starts a joined line is flagged too.
     """
     openings: dict[int, list[_Opening]] = {}
     index = 0
     while index < len(lines):
         last = index
-        while last + 1 < len(lines) and _continues(lines[last]):
+        while last + 1 < len(lines) and _continues(lines[last], last > index):
             last += 1
         if last == index:
             text, starts = lines[index], [0]
@@ -218,10 +235,11 @@ def _read_joined(text: str, starts: list[int], first: int, flag: _Flag, openings
         return
     cleaned = _QUOTING_RE.sub("", text)
     matches = list(_USE_RE.finditer(cleaned))
-    if not matches:
+    if not matches and len(starts) == 1:
         return
     # ``removed[k]`` is the place in ``cleaned`` where the k-th removed character stood.
-    removed = array("q", (found.start() - count for count, found in enumerate(_QUOTING_RE.finditer(text))))
+    quoting = array("q", (found.start() for found in _QUOTING_RE.finditer(text)))
+    removed = array("q", (place - count for count, place in enumerate(quoting)))
     # What starts the line is read in the text as written: a quote before a name is not the start of the line.
     lead = len(text) - len(text.lstrip())
     # A name right after the ``#`` of a line that starts with one is commented out. That is all that is skipped:
@@ -231,14 +249,27 @@ def _read_joined(text: str, starts: list[int], first: int, flag: _Flag, openings
     def original(position: int) -> int:
         return position + bisect_right(removed, position)
 
+    # A name that starts a joined line, right after the text of the line before (``bump\\`` and ``source=(``).
+    known = {match.start() for match in matches}
+    for start in starts[1:]:
+        place = start - bisect_left(quoting, start)
+        if place not in known and (match := _NAME_RE.match(cleaned, place, place + _LONGEST_NAME)) is not None:
+            matches.append(match)
+            known.add(place)
+    matches.sort(key=lambda match: match.start())
+    seen = first
     for match in matches:
         name, op = match["name"], match["op"]
         start, end = match.start(), match.end()
         origin = original(start)
-        if origin == commented:
-            continue
         line = first + bisect_right(starts, origin) - 1
+        if origin == commented and line == first + bisect_right(starts, lead) - 1:
+            continue
         number = line + 1
+        if line != seen:
+            seen = line
+            if not text[starts[line - first] : origin].strip():
+                flag(number, name, "continued")
         if op == "[":
             flag(number, name, "element")
         else:
@@ -380,6 +411,13 @@ class _OpenArray:
                 return self._stop(index, number, flag, "substitution")
             elif char == "(":
                 return self._stop(index, number, flag, "unreadable")
+            elif char == "[" and not self.in_word:
+                plain = _PLAIN_BRACKET_RE.match(line, index)
+                if plain is None:
+                    return self._stop(index, number, flag, "unreadable")
+                for part in plain[0]:
+                    self._add(part, number)
+                index = plain.end() - 1
             elif char == "$":
                 if following in {"'", '"'}:
                     return self._stop(index, number, flag, "ansi")
