@@ -34,7 +34,8 @@ analysis. Manual review is still required.
   quoted or escaped (`"sudo" …`, `s\udo …`).
 - Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups, a one-line `if … fi` or
   `for`/`while`/`until`/`select` loop piped into a shell (`for …; do curl …; done | sh`),
-  `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell. `python`,
+  `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell (missed after a
+  `$'…'` that holds an escaped quote). `python`,
   `perl`, `ruby`, `node` and `php` count as shells only when they read their program
   from stdin: no argument, or `-` (`--` for `php`), after the few flags the tool
   lists (for example `python3 -u -`). A group

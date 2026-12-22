@@ -5,7 +5,7 @@ from collections.abc import Collection, Mapping
 
 from aur_diff_sentinel.models import SourceLine
 from aur_diff_sentinel.pkgbuild_syntax import physical_lines
-from aur_diff_sentinel.shell_lexer import opening_quote, strip_unquoted_comment
+from aur_diff_sentinel.shell_lexer import QuoteReader, strip_unquoted_comment
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 
@@ -200,26 +200,5 @@ def _brace_delta(content: str) -> int:
     counted, or a function context tracker can lose track of an enclosing
     function body (e.g. a string literal containing ``"{"``).
     """
-    code = strip_unquoted_comment(content)
-    delta = 0
-    quote: str | None = None
-    escape = False
-    for index, char in enumerate(code):
-        if escape:
-            escape = False
-            continue
-        if char == "\\" and quote != "'":
-            escape = True
-            continue
-        if quote is not None:
-            if char == quote[-1]:
-                quote = None
-            continue
-        if char in {"'", '"'}:
-            quote = opening_quote(code, index)
-            continue
-        if char == "{":
-            delta += 1
-        elif char == "}":
-            delta -= 1
-    return delta
+    reader = QuoteReader(strip_unquoted_comment(content))
+    return sum((char == "{") - (char == "}") for _index, char in reader if reader.quote is None)

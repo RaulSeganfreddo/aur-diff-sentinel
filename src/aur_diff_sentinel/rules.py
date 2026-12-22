@@ -138,7 +138,9 @@ def _here_string_word_starts(segment: str) -> set[int]:
     and ``bash <<< $(curl ...)`` both start at the substitution. A substitution
     that only begins part of the word (``"x $(curl ...)"``) or that sits in
     quoted text (``echo "<<< $(curl ...)"``) does not start a here-string word.
-    The scan is linear and runs once per segment.
+    The scan is linear and runs once per segment. It reads ``$'...'`` as a plain
+    quote, unlike :class:`QuoteReader`: neither follows the strings inside a
+    ``"$(...)"``, where a ``$'`` that is only text would hide the here-string.
     """
     starts: set[int] = set()
     quote: str | None = None

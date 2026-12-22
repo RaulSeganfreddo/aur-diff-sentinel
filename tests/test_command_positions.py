@@ -325,6 +325,7 @@ POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     (f'bash<<<"$(curl -s {URL})"', "build", CURL_BASH, set()),
     (f"bash <<< $(curl -s {URL})", "build", CURL_BASH, set()),
     (f'sudo bash <<< "$(curl -s {URL})"', "build", CURL_BASH, set()),
+    (f"bash -s \"$(echo \"$'\\'\")\" <<< \"$(curl -s {URL})\"", "build", CURL_BASH, set()),
     ('bash <<< "$(echo ZWNobyBoaQ== | base64 -d)"', "build", {"decoded-pipe-shell"}, set()),
     ("(echo ZWNobyBoaQ==) | base64 -d | sh", "build", {"decoded-pipe-shell"}, set()),
     # Other reserved words and ``time -p``.
@@ -1329,6 +1330,7 @@ class QuotingAndBackgroundTests(unittest.TestCase):
         self.assertEqual(_brace_delta("echo 'a\\'; {"), 1)
         self.assertEqual(_brace_delta("echo 'a\\{'"), 0)
         self.assertEqual(_brace_delta("echo $'a\\'{'"), 0)
+        self.assertEqual(_brace_delta("{ a # }"), 1)
         self.assertIn("network-in-build", self._ids(f"echo 'a\\'; {{\n  true; }}\n  wget {URL}"))
 
     def test_opening_quote(self) -> None:
