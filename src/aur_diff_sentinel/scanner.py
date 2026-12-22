@@ -10,6 +10,7 @@ from aur_diff_sentinel.pkgbuild_analysis import analyze_array_subscripts, analyz
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
 from aur_diff_sentinel.rules import RULES
+from aur_diff_sentinel.shell_analysis import with_semicolons
 from aur_diff_sentinel.shell_lexer import strip_unquoted_comment
 from aur_diff_sentinel.source_lines import (
     is_full_line_comment,
@@ -49,20 +50,24 @@ def _scan_lines_once(
     for line in lines:
         if is_full_line_comment(line.content):
             continue
-        code = strip_unquoted_comment(line.content)
-        regex_line = line if code == line.content else replace(line, content=code)
-        for rule in rules:
-            candidate = line if rule.matcher is not None else regex_line
-            if rule.matches(candidate):
-                findings.append(
-                    Finding.from_source(
-                        line,
-                        rule_id=rule.id,
-                        severity=rule.severity,
-                        message=rule.message,
-                        hint=rule.hint,
+        # A line that leaves out a ``;`` is read as it is and with the ``;``
+        # written; as below, the second reading can only add findings.
+        for content in dict.fromkeys((line.content, with_semicolons(line.content))):
+            matcher_line = line if content == line.content else replace(line, content=content)
+            code = strip_unquoted_comment(content)
+            regex_line = matcher_line if code == content else replace(line, content=code)
+            for rule in rules:
+                candidate = matcher_line if rule.matcher is not None else regex_line
+                if rule.matches(candidate):
+                    findings.append(
+                        Finding.from_source(
+                            line,
+                            rule_id=rule.id,
+                            severity=rule.severity,
+                            message=rule.message,
+                            hint=rule.hint,
+                        )
                     )
-                )
 
     return _dedupe_findings(findings)
 

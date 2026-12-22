@@ -11,46 +11,51 @@ from aur_diff_sentinel.command_analysis import (
     is_js_package_manager_command,
 )
 from aur_diff_sentinel.models import Finding, Severity, SourceLine
-from aur_diff_sentinel.shell_analysis import shell_commands
+from aur_diff_sentinel.shell_analysis import shell_commands, with_semicolons
 from aur_diff_sentinel.source_lines import is_full_line_comment
 
 
 def sequence_findings(lines: list[SourceLine]) -> list[Finding]:
     findings: list[Finding] = []
-    working_directory_by_block: dict[tuple[str | None, str | None, str | None, int | None], str] = {}
     seen_temp_package_install: set[tuple[str | None, str | None, str | None, int | None]] = set()
+    as_written = [
+        line for line in lines
+        if line.execution_context in {"scriptlet", "hook"} and not is_full_line_comment(line.content)
+    ]
+    completed = [with_semicolons(line.content) for line in as_written]
 
-    for line in lines:
-        if is_full_line_comment(line.content):
-            continue
-        block_key = _sequence_block_key(line)
-        if line.execution_context not in {"scriptlet", "hook"}:
-            continue
-        for command in shell_commands(line.content):
-            if is_cd_to_temp_dir(command):
-                working_directory_by_block[block_key] = "temporary"
-                continue
-            if is_cd_to_non_temp_dir(command):
-                working_directory_by_block[block_key] = "non-temporary"
-                continue
-            if (
-                is_js_package_manager_command(command)
-                and working_directory_by_block.get(block_key) == "temporary"
-                and block_key not in seen_temp_package_install
-            ):
-                findings.append(
-                    Finding.from_source(
-                        line,
-                        rule_id="temporary-directory-package-install",
-                        severity=Severity.HIGH,
-                        message="Package manager runs from a temporary directory",
-                        hint=(
-                            "Installing packages from /tmp or /var/tmp in an install script "
-                            "or pacman hook runs on the live system and needs review."
-                        ),
+    # The directory is followed once per reading, so the second can only add findings.
+    for contents in ([line.content for line in as_written], completed):
+        working_directory_by_block: dict[tuple[str | None, str | None, str | None, int | None], str] = {}
+        for line, content in zip(as_written, contents):
+            block_key = _sequence_block_key(line)
+            for command in shell_commands(content):
+                if is_cd_to_temp_dir(command):
+                    working_directory_by_block[block_key] = "temporary"
+                    continue
+                if is_cd_to_non_temp_dir(command):
+                    working_directory_by_block[block_key] = "non-temporary"
+                    continue
+                if (
+                    is_js_package_manager_command(command)
+                    and working_directory_by_block.get(block_key) == "temporary"
+                    and block_key not in seen_temp_package_install
+                ):
+                    findings.append(
+                        Finding.from_source(
+                            line,
+                            rule_id="temporary-directory-package-install",
+                            severity=Severity.HIGH,
+                            message="Package manager runs from a temporary directory",
+                            hint=(
+                                "Installing packages from /tmp or /var/tmp in an install script "
+                                "or pacman hook runs on the live system and needs review."
+                            ),
+                        )
                     )
-                )
-                seen_temp_package_install.add(block_key)
+                    seen_temp_package_install.add(block_key)
+        if contents == completed:
+            break
 
     return findings
 
