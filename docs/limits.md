@@ -12,12 +12,21 @@ analysis. Manual review is still required.
 - Source, checksum, and dependency comparisons support limited metadata syntax.
 - Some shell constructs can be missed: a diff that changes only one line of a
   multi-line (`\`) command and here-documents.
+- Commands are looked for line by line. One is missed after a `case` pattern (`x) curl …`), after a
+  redirection or `coproc` that comes first, and on the line that closes a string opened on an earlier one.
+  A `}` that is only an argument (`echo }`) is read as the end of the function, so the rules that
+  need to know the function miss what follows. A string that holds a `$(…)` with strings of its own
+  (`"$(echo " # ")"`) can be misread when these hold a quote, a `#` or a `;`.
+  An `&` inside `$[…]` or a `[…]` pattern is read as the end of the command, and a `$(`, `${` or `"` left
+  open between backquotes hides the rest of the line. Lines of a here-document or of a string that spans
+  several lines are read as commands, so prose with `;` or `&` before a command name can be reported.
 - Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups,
   `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell. `python`,
   `perl`, `ruby`, `node` and `php` count as shells only when they read their program
   from stdin: no argument, or `-` (`--` for `php`), after the few flags the tool
   lists (for example `python3 -u -`). A group
-  that is not closed on the same line keeps the line-by-line reading, payloads
+  that is not closed on the same line keeps the line-by-line reading, a pipe after `done`, `fi` or
+  `esac` is not followed back into the loop or condition (`for …; do curl …; done | sh`), payloads
   nested more than two levels deep are not followed, a here-string word that only
   contains a download (`"x $(curl …)"`) is not read as a script, an interpreter
   given a program (`-c`, `-e`, `-m`, a script path) or an option the tool does not list
@@ -31,10 +40,9 @@ analysis. Manual review is still required.
   `~user`, `$XDG_CONFIG_HOME`, and a `cd` into the directory first are not resolved, and a
   quoted `"~/…"` is reported even though Bash does not expand it. Other writers (`tee`, `ln`,
   `sed -i`, `dd`, `curl -o`) are not followed. For `install`, `cp` and `mv` the destination
-  is the last word once the redirections and `&` at the end of the command (`2>/dev/null`,
+  is the last word once the redirections at the end of the command (`2>/dev/null`,
   `> f`) are dropped. `-t DIR` and `--target-directory DIR` are not read (the last word stays the
-  destination, so `cp -t "$pkgdir/etc" /etc/x` is reported), and neither is a `&` glued to the last
-  word.
+  destination, so `cp -t "$pkgdir/etc" /etc/x` is reported).
 - In `--diff` mode, function context comes only from the lines inside each hunk;
   `updates` uses the full candidate file.
 - In `--diff` mode, a value inside a long multi-line array whose opening line is

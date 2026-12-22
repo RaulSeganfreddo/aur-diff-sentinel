@@ -5,7 +5,7 @@ from collections.abc import Collection, Mapping
 
 from aur_diff_sentinel.models import SourceLine
 from aur_diff_sentinel.pkgbuild_syntax import physical_lines
-from aur_diff_sentinel.shell_analysis import strip_unquoted_comment
+from aur_diff_sentinel.shell_analysis import opening_quote, strip_unquoted_comment
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 
@@ -204,19 +204,19 @@ def _brace_delta(content: str) -> int:
     delta = 0
     quote: str | None = None
     escape = False
-    for char in code:
+    for index, char in enumerate(code):
         if escape:
             escape = False
             continue
-        if char == "\\":
+        if char == "\\" and quote != "'":
             escape = True
             continue
         if quote is not None:
-            if char == quote:
+            if char == quote[-1]:
                 quote = None
             continue
         if char in {"'", '"'}:
-            quote = char
+            quote = opening_quote(code, index)
             continue
         if char == "{":
             delta += 1
