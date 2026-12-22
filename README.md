@@ -159,7 +159,10 @@ Conservative regexes and lightweight context checks cover:
 - **Checksums:** skipped verification, removed arrays, weaker algorithms (makepkg
   checks every algorithm, so the strongest non-empty checksum array counts), and
   source/checksum count mismatches, with source context for VCS cases.
-- **Array syntax:** array subscripts that Bash computes when the `PKGBUILD` runs
+- **Array syntax:** source, checksum, and dependency arrays written in unusual
+  ways, such as brace expansions, `$'…'`, command substitutions, or assignments
+  other than at the start of a line (`array-syntax-unsupported`), array subscripts
+  that Bash computes when the `PKGBUILD` runs
   (`array-subscript-unresolved`), brace expansions larger than the tool
   reads, about 10,000 words or 1 MB for one array and about the same for a whole
   file (`array-expansion-too-large`), and arrays assigned or unset through

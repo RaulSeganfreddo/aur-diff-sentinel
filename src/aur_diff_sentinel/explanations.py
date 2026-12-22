@@ -132,7 +132,8 @@ EXPLANATIONS: dict[str, Explanation] = {
     "array-syntax-unsupported": Explanation(
         what=(
             "A source, checksum or dependency array is written with syntax the tool does not interpret: a brace "
-            "expansion, $'...' or $\"...\", a command substitution, an assignment inside a command line or by subscript, "
+            "expansion, $'...' or $\"...\", a command substitution, an assignment inside a command line, after a line that "
+            "ends in a backslash or by subscript, "
             "a source name cut by :: inside an expansion, or an architecture suffix that is not in lowercase."
         ),
         why=(
