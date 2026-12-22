@@ -7,14 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from aur_diff_sentinel.shell_lexer import (
-    command_substitution_spans,
-    command_substitutions,
-    missing_semicolons,
-    quoted_payloads,
-    shell_parts,
-    strip_unquoted_comment,
-)
+from aur_diff_sentinel.shell_lexer import command_substitutions, shell_parts, strip_unquoted_comment
 
 
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
@@ -45,44 +38,28 @@ COMMAND_START = (
 )
 
 
-_MISSING_SEMICOLON_RE = re.compile(
-    r"(?:[)}]|\]\]|\b(?:fi|done|esac)\s|\b(?:for|select)\s+\S+\s)\s*(?:then|do|else|elif|fi|done|[{}])"
+# Where Bash needs no ``;``: before a reserved word that follows the end of a compound
+# command, and before the body in ``for x do`` and ``for ((;;)) {``. Quotes are not looked
+# at, so none can hide such a place; one in a quoted sentence only adds a ``;`` to it.
+_WORD_END = r"(?=[\s;&|()<>]|$)"
+_AFTER_A_CLOSER_RE = re.compile(
+    r"(\)|\]\](?=\s)|(?:^|[;&]|\bin\s)\s*(?:\}|fi|done|esac)(?=\s))"
+    rf"((?:\s*(?:then|do|else|elif|fi|done|esac|\}}){_WORD_END})+)"
 )
-_MAX_COMPLETED_DEPTH = 8  # of substitutions and payloads in each other
-_NO_QUOTES = str.maketrans("", "", "'\"\\")
+_LOOP_BODY_RE = re.compile(
+    rf"((?:^|[;&|(){{'\"`!]|\b(?:{_RESERVED_ALTERNATION})\s)\s*(?:for|select)\s+[A-Za-z_]\w*\s|\)\))"
+    rf"\s*(?=(?:do|\{{){_WORD_END})"
+)
 
 
 def with_semicolons(content: str) -> str:
     """Return ``content`` with the ``;`` that Bash lets out after a compound command written.
 
     ``if { a; } then b; fi`` becomes ``if { a; } ; then b; fi``, which the readers
-    here and the rules on raw text split as any other line. The text of
-    substitutions and of quoted ``-c`` payloads is completed too.
+    here and the rules on raw text split as any other line.
     """
-    pieces: list[str] = []
-    position = 0
-    for place in sorted(_semicolon_places(content)):
-        pieces += [content[position:place], "; "]
-        position = place
-    return "".join([*pieces, content[position:]])
-
-
-def _semicolon_places(content: str, *, depth: int = 0) -> set[int]:
-    if depth > _MAX_COMPLETED_DEPTH or not _MISSING_SEMICOLON_RE.search(content.translate(_NO_QUOTES)):
-        return set()
-    places = set(missing_semicolons(content))
-    payloads = quoted_payloads(content)
-    in_payloads = {index for indices in payloads for index in indices}
-    # Each character is read once per level: a substitution in a payload is left to the payload.
-    nested = payloads + [
-        range(start + (1 if content[start] == "`" else 2), end)
-        for start, end, _inner in command_substitution_spans(content)
-        if start not in in_payloads
-    ]
-    for indices in nested:
-        inner = "".join([content[index] for index in indices])
-        places.update(indices[place] for place in _semicolon_places(inner, depth=depth + 1))
-    return places
+    content = _AFTER_A_CLOSER_RE.sub(lambda match: match[1] + re.sub(r"\s*(\S+)", r" ; \1", match[2]), content)
+    return _LOOP_BODY_RE.sub(r"\1 ; ", content)
 
 
 def shell_commands(content: str, *, depth: int = 0) -> list[list[str]]:

@@ -6,8 +6,6 @@ from aur_diff_sentinel.shell_lexer import (
     QuoteReader,
     command_substitution_spans,
     command_substitutions,
-    missing_semicolons,
-    quoted_payloads,
     shell_parts,
     strip_unquoted_comment,
 )
@@ -49,47 +47,6 @@ class LineReaderTests(unittest.TestCase):
         ):
             with self.subTest(content=content):
                 self.assertEqual([part[:2] for part in shell_parts(content)], expected)
-
-    def test_quoted_payloads(self) -> None:
-        for content, expected in (
-            ("sh -c 'a b' c", ["a b"]),
-            ('sh -ec "a \\"b\\" \\x"', ['a "b" \\x']),
-            ("sh -c 'a'\\''b' 'c'", ["a'b", "c"]),
-            ("sh -c 'a\\' 'b c'", ["a\\", "b c"]),
-            ("sh -c $'a\\'b'", ["a'b"]),
-            ('sh -c "a $(b "c d") `e "f"`"', ['a $(b "c d") `e "f"`']),
-            ("sh -c 'a", ["a"]),
-            ('sh -c "$(a', ["$(a"]),
-            ("sh -c '\\", ["\\"]),
-            ("sh -c \"\\", ["\\"]),
-            ("sh -c a; b 'c d'", []),
-            ("sh -x 'a b'", []),
-            ("sh 'a b' -c", []),
-            ("", []),
-        ):
-            with self.subTest(content=content):
-                words = ["".join(content[index] for index in indices) for indices in quoted_payloads(content)]
-                self.assertEqual(words, expected)
-
-    def test_missing_semicolons(self) -> None:
-        # "@" marks each place where Bash needs no ``;`` though a command ends there.
-        for marked in (
-            "if (a) @then b; fi", "if a; then { b; } @else (c) @fi", "if [[ (x) ]] @then b; fi", "for x @do a; done",
-            "for ((;;)) @{ a; }", "for((;;))@{ a; }", "if if a; then b; fi @then c; fi", "case x in x) a;; esac @fi",
-            "case x in (a) if (b) @then c; fi;; esac", "if time -p (a) @then b; fi", "function f { (a) @}",
-            "f() { (a) @}", "f() if (a) @then b; fi", "case x in [[) if (a) @then b; fi;; esac", "echo $$(a) then b",
-            "if [[ a ]] @then b; fi", "if (a \"x)\" 'y)') @then b; fi",
-            "f() { a; }", "((a)) && { b; }", "echo a } then b", "echo $(a) then b", "echo ${x:-)} then b", "echo '(a) then b'",
-            'echo "$(echo "(a) then b")"', "a=(b) then c", "echo ]] then b", "echo @(a) then b", "if (a) >f then b; fi",
-            "echo \\) then b", "echo in then b", "echo f() } then b", "for do in x; do a; done", "", ")", "(", "}",
-        ):
-            with self.subTest(marked=marked):
-                places = missing_semicolons(marked.replace("@(", "\0").replace("@", "").replace("\0", "@("))
-                expected: list[int] = []
-                for index, char in enumerate(marked):
-                    if char == "@" and marked[index + 1 : index + 2] != "(":
-                        expected.append(index - len(expected))
-                self.assertEqual(places, expected)
 
     def test_a_comment_starts_only_at_an_unquoted_word_start(self) -> None:
         for content, expected in (

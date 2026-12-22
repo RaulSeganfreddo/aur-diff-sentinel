@@ -20,6 +20,10 @@ analysis. Manual review is still required.
   An `&` inside `$[…]` or a `[…]` pattern is read as the end of the command, and a `$(`, `${` or `"` left
   open between backquotes hides the rest of the line. Lines of a here-document or of a string that spans
   several lines are read as commands, so prose with `;` or `&` before a command name can be reported.
+  Where Bash needs no `;` (`if (a) then b; fi`) the line is also read with one written there, wherever it
+  stands, so quoted prose such as `"(optional) then sudo …"` can be reported too.
+- A command name held in a variable (`c=curl; $c …`) is not resolved, and some rules miss one that is
+  quoted or escaped (`"sudo" …`, `s\udo …`).
 - Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups, a one-line `if … fi` or
   `for`/`while`/`until`/`select` loop piped into a shell (`for …; do curl …; done | sh`),
   `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell. `python`,
