@@ -7,6 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NamedTuple
 
+from aur_diff_sentinel.shell_lexer import command_substitutions, shell_parts, strip_unquoted_comment
+
 
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 EXEC_VALUE_RE = re.compile(r"^\s*Exec\s*=\s*(.*)$", re.IGNORECASE)
@@ -42,7 +44,7 @@ def shell_commands(content: str, *, depth: int = 0) -> list[list[str]]:
 
     content = strip_unquoted_comment(_exec_value(content))
     commands: list[list[str]] = []
-    for segment, _operator in _split_shell_parts(content):
+    for segment, _operator, _events in shell_parts(content):
         tokens = tokens_from_shell_segment(segment)
         tokens = _strip_command_prefix(tokens)
         if not tokens:
@@ -66,7 +68,7 @@ def shell_segments(content: str) -> list[tuple[list[str], str]]:
     """
     content = strip_unquoted_comment(_exec_value(content))
     segments: list[tuple[list[str], str]] = []
-    for segment, _operator in _split_shell_parts(content):
+    for segment, _operator, _events in shell_parts(content):
         tokens = _strip_command_prefix(tokens_from_shell_segment(segment))
         if tokens:
             segments.append((tokens, segment))
@@ -108,7 +110,7 @@ def pipeline_feeds(
     content = strip_unquoted_comment(_exec_value(content))
     pending = False  # an earlier stage of the current pipeline contains a producer
     frames: list[_GroupFrame] = []
-    for part in _scan_shell_parts(content):
+    for part in shell_parts(content):
         events = part.events
         # Openers sit before the command they enclose; substitutions and closers after it.
         for event in events:
@@ -158,62 +160,6 @@ def pipeline_feeds(
     return False
 
 
-# A '#' starts a comment only at the start of a word. ')' is deliberately not
-# listed: in bash it commonly closes a command or process substitution without
-# ending the word (``v=$(true)#`` keeps the '#' literal), so treating it as a
-# boundary would truncate real code and hide findings. Not stripping a real
-# comment is the safe direction; stripping code is not.
-_COMMENT_WORD_BOUNDARY_CHARS = {";", "&", "|", "("}
-
-
-def opening_quote(content: str, index: int) -> str:
-    """Return the kind of quote that the unquoted quote character at ``index`` opens: ``"``, ``'`` or ``$'``.
-
-    A backslash is an ordinary character in ``'...'`` and escapes in the other
-    two, so ``'a\\'`` is closed and ``$'a\\'`` is not. Of a run of ``$`` only the
-    last of an odd number starts ``$'`` (``$$`` is the process id), and an
-    escaped ``$`` does not count. Whatever the kind, its last character closes it.
-    """
-    if content[index] != "'":
-        return content[index]
-    dollars = index
-    while dollars and content[dollars - 1] == "$":
-        dollars -= 1
-    backslashes = dollars
-    while backslashes and content[backslashes - 1] == "\\":
-        backslashes -= 1
-    escaped = (dollars - backslashes) % 2
-    return "$'" if index > dollars and (index - dollars - escaped) % 2 else "'"
-
-
-def strip_unquoted_comment(content: str) -> str:
-    quote: str | None = None
-    escape = False
-    at_word_boundary = True
-    for index, char in enumerate(content):
-        if escape:
-            escape = False
-            at_word_boundary = False
-            continue
-        if char == "\\" and quote != "'":
-            escape = True
-            at_word_boundary = False
-            continue
-        if quote is not None:
-            if char == quote[-1]:
-                quote = None
-            at_word_boundary = False
-            continue
-        if char in {"'", '"'}:
-            quote = opening_quote(content, index)
-            at_word_boundary = False
-            continue
-        if char == "#" and at_word_boundary:
-            return content[:index].rstrip()
-        at_word_boundary = char.isspace() or char in _COMMENT_WORD_BOUNDARY_CHARS
-    return content
-
-
 def command_name(token: str) -> str:
     return os.path.basename(token).lower()
 
@@ -232,143 +178,8 @@ def _exec_value(content: str) -> str:
 _PIPE_OPERATORS = {"|", "|&"}
 
 
-class _ShellPart(NamedTuple):
-    segment: str
-    operator: str | None
-    # Unquoted group markers in order: "G" group ``(``, "O" other ``(`` (``$(``,
-    # ``<(``, arrays), ")" a closing paren, "{" and "}" standalone braces.
-    events: str
-
-
-def _split_shell_parts(content: str) -> list[tuple[str, str | None]]:
-    return [(part.segment, part.operator) for part in _scan_shell_parts(content)]
-
-
-def _scan_shell_parts(content: str) -> list[_ShellPart]:
-    parts: list[_ShellPart] = []
-    current: list[str] = []
-    events: list[str] = []
-    quote: str | None = None
-    escape = False
-    index = 0
-    last_paren = (-2, "O")  # (index, kind) of the previous unquoted "("
-    background = _background_operators(content) if "&" in content else frozenset()
-
-    while index < len(content):
-        char = content[index]
-        if escape:
-            current.append(char)
-            escape = False
-            index += 1
-            continue
-        if char == "\\" and quote != "'":
-            current.append(char)
-            escape = True
-            index += 1
-            continue
-        if quote is not None:
-            current.append(char)
-            if char == quote[-1]:
-                quote = None
-            index += 1
-            continue
-        if char in {"'", '"'}:
-            current.append(char)
-            quote = opening_quote(content, index)
-            index += 1
-            continue
-        if content.startswith("&&", index) or content.startswith("||", index):
-            _append_part(parts, current, events, content[index : index + 2])
-            current, events = [], []
-            index += 2
-            continue
-        if content.startswith("|&", index):
-            _append_part(parts, current, events, "|&")
-            current, events = [], []
-            index += 2
-            continue
-        if char in {";", "|"} or index in background:
-            _append_part(parts, current, events, char)
-            current, events = [], []
-            index += 1
-            continue
-        previous = content[index - 1] if index else ""
-        following = content[index + 1] if index + 1 < len(content) else ""
-        if char == "(":
-            if previous == "" or previous.isspace() or previous in ";&|{":
-                kind = "O" if _next_non_space(content, index + 1) == ")" else "G"
-            elif previous == "(" and last_paren[0] == index - 1:
-                kind = last_paren[1]
-            else:
-                kind = "O"
-            last_paren = (index, kind)
-            events.append(kind)
-        elif char == ")":
-            events.append(")")
-        elif char == "{" and (previous == "" or previous.isspace() or previous in ";&|(") and (
-            following == "" or following.isspace()
-        ):
-            events.append("{")
-        elif char == "}" and (previous == "" or previous.isspace() or previous in ";&|)") and (
-            following == "" or following.isspace() or following in ";&|)"
-        ):
-            events.append("}")
-        current.append(char)
-        index += 1
-
-    _append_part(parts, current, events, None)
-    return parts
-
-
-def _background_operators(content: str) -> frozenset[int]:
-    """Return where a lone ``&`` ends a command, so not in ``&&``, ``|&`` or a redirection (``2>&1``, ``&>f``).
-
-    One inside a quote, a substitution or ``${...}`` is not returned: it does
-    not end the command that holds them (``curl "$(echo "u?a&b")" | sh``), and
-    the text of a substitution is read as commands of its own.
-    """
-    found: set[int] = set()
-    index = 0
-    while index < len(content):
-        char = content[index]
-        following = content[index + 1 : index + 2]
-        if char == "\\" or (char == "$" and following == "$"):
-            index += 2
-        elif char in {"'", '"', "`"} or (char in "$<>" and following == "(") or (char == "$" and following == "{"):
-            end = _nested_end(content, index)
-            if end is None:
-                break
-            index = end + 1
-        elif (char == "|" and following in {"|", "&"}) or (char in "<>" and following == "&"):
-            index += 2
-        elif char == "&" and following in {"&", ">"}:
-            index += 2
-        else:
-            if char == "&":
-                found.add(index)
-            index += 1
-    return frozenset(found)
-
-
 def _without_closing_parens(token: str) -> str:
     return token if "(" in token else token.rstrip(")")
-
-
-def _next_non_space(content: str, index: int) -> str:
-    while index < len(content) and content[index].isspace():
-        index += 1
-    return content[index] if index < len(content) else ""
-
-
-def _append_part(
-    parts: list[_ShellPart],
-    chars: list[str],
-    events: list[str],
-    operator: str | None,
-) -> None:
-    segment = "".join(chars).strip()
-    if segment:
-        parts.append(_ShellPart(segment, operator, "".join(events)))
 
 
 def command_prefix_length(tokens: list[str]) -> int:
@@ -661,130 +472,4 @@ def _shell_c_payload(tokens: list[str]) -> str | None:
         if token == "-c" or (token.startswith("-") and "c" in token[1:]):
             return tokens[index + 1] if index + 1 < len(tokens) else None
         index += 1
-    return None
-
-
-def command_substitutions(content: str) -> list[str]:
-    """Extract the inner command text of ``$(...)``, ```` `...` ````, ``<(...)``, and ``>(...)``.
-
-    Arithmetic expansion (``$((...))``) is excluded, and text inside single quotes is
-    not scanned, since single quotes suppress shell expansion.
-    """
-    return [inner for _marker_start, _end, inner in command_substitution_spans(content)]
-
-
-def command_substitution_spans(content: str) -> list[tuple[int, int, str]]:
-    """Like ``command_substitutions``, but also return each match's raw text span.
-
-    Each item is ``(marker_start, end, inner)``: ``marker_start`` is the index of
-    the substitution's opening delimiter (``$``, `` ` ``, ``<``, or ``>``) in
-    ``content``, and ``end`` is the index just past its closing delimiter, or the
-    end of ``content`` for one that is not closed there. This
-    lets a caller inspect the raw, quote-preserved text immediately before a
-    substitution (e.g. to tell whether it is an executed operand rather than an
-    arbitrary argument value).
-    """
-    spans: list[tuple[int, int, str]] = []
-    index = 0
-    length = len(content)
-    quote: str | None = None
-    plain_angles = False  # a ``<(`` or ``>(`` in double quotes was not closed
-
-    while index < length:
-        char = content[index]
-        if char == "\\" and quote != "'":
-            index += 2
-            continue
-        if quote is not None and char == quote[-1]:
-            quote = None
-            index += 1
-            continue
-        if quote is None and char in {"'", '"'}:
-            quote = opening_quote(content, index)
-            index += 1
-            continue
-        if quote in {"'", "$'"}:
-            index += 1
-            continue
-        if plain_angles and quote == '"' and char in "<>":
-            index += 1
-            continue
-        if char == "`" or content.startswith(("$(", "<(", ">("), index):
-            inner_start = index + (1 if char == "`" else 2)
-            end = _nested_end(content, index)
-            if end is not None and content.startswith("$((", index):
-                index = end + 1
-                continue
-            if end is None and quote == '"' and char in "<>":
-                # Plain text: Bash substitutes no process inside double quotes. The next ones are not
-                # looked at, since each could read the line to its end.
-                plain_angles = True
-                index += 2
-                continue
-            if end is None:
-                # Left open, on this line or as read here: what follows is still text that runs.
-                spans.append((index, length, content[inner_start:]))
-                break
-            spans.append((index, end + 1, content[inner_start:end]))
-            index = end + 1
-            continue
-        index += 1
-
-    return spans
-
-
-def _nested_end(content: str, start: int) -> int | None:
-    """Return the index of the character that closes the quote, substitution or ``${`` at ``start``.
-
-    Each nested one is followed to its own end, so a ``)`` in a string does not
-    close the ``$(`` around it, and a ``"`` inside ``"$(...)"`` opens a new
-    string. A ``'`` is an ordinary character in ``"..."`` and in a ``${...}``
-    directly in it (``"${x:-it's}"``), and ``$$`` is the process id, so ``$${``
-    opens nothing. The nesting is an explicit stack, so depth costs no
-    recursion. ``None`` means that it is not closed in ``content``.
-    """
-    length = len(content)
-    if content[start] == "'":
-        return _single_quote_end(content, start)
-    if content[start] in {'"', "`"}:
-        closers = [content[start]]
-        index = start + 1
-    else:
-        closers = ["}" if content[start + 1] == "{" else ")"]
-        index = start + 2
-    while index < length:
-        char = content[index]
-        if char == "\\" or content.startswith("$$", index):
-            index += 2
-            continue
-        if char == closers[-1]:
-            closers.pop()
-            if not closers:
-                return index
-        elif char in {'"', "`"}:
-            closers.append(char)
-        elif content.startswith(("$(", "${"), index):
-            index += 1
-            closers.append(")" if content[index] == "(" else "}")
-        elif char == "(" and closers[-1] == ")":
-            closers.append(")")
-        elif char == "'" and closers[-1] != '"' and closers[-2:] != ['"', "}"]:
-            end = _single_quote_end(content, index)
-            if end is None:
-                return None
-            index = end
-        index += 1
-    return None
-
-
-def _single_quote_end(content: str, start: int) -> int | None:
-    """Return the index of the ``'`` that closes the ``'...'`` or ``$'...'`` whose quote is at ``start``."""
-    if opening_quote(content, start) == "'":
-        end = content.find("'", start + 1)
-        return None if end < 0 else end
-    index = start + 1
-    while index < len(content):
-        if content[index] == "'":
-            return index
-        index += 2 if content[index] == "\\" else 1
     return None

@@ -14,7 +14,6 @@ from aur_diff_sentinel.shell_analysis import (
     SHELL_INTERPRETERS,
     command_name,
     command_prefix_length,
-    command_substitution_spans,
     pipeline_feeds,
     reads_program_from_stdin,
     shell_commands,
@@ -22,6 +21,7 @@ from aur_diff_sentinel.shell_analysis import (
     tokens_from_shell_segment,
     without_trailing_redirections,
 )
+from aur_diff_sentinel.shell_lexer import command_substitution_spans
 
 
 SCRIPTLET_CONTEXTS = {"scriptlet", "hook"}

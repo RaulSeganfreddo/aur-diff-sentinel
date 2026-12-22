@@ -887,7 +887,7 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("curl-pipe-shell", rule_ids(same_line_form))
 
     def test_comment_detection_guards(self) -> None:
-        from aur_diff_sentinel.shell_analysis import strip_unquoted_comment
+        from aur_diff_sentinel.shell_lexer import strip_unquoted_comment
 
         # A real comment following unescaped whitespace is still stripped.
         self.assertEqual(strip_unquoted_comment("x=1 # comment"), "x=1")

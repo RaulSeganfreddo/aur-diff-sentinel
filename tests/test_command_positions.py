@@ -12,17 +12,19 @@ from aur_diff_sentinel.rules import REDIRECT_TO_SENSITIVE_HOME_RE, RULES, _comma
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.shell_analysis import (
     COMMAND_START,
-    _background_operators,
-    _scan_shell_parts,
     _strip_command_prefix,
     command_prefix_length,
-    command_substitutions,
-    opening_quote,
     pipeline_feeds,
     reads_program_from_stdin,
     shell_commands,
     tokens_from_shell_segment,
     without_trailing_redirections,
+)
+from aur_diff_sentinel.shell_lexer import (
+    background_operators,
+    command_substitutions,
+    opening_quote,
+    shell_parts,
 )
 from aur_diff_sentinel.source_lines import FUNCTION_START_RE, _brace_delta
 from aur_diff_sentinel.update_review import review_updates
@@ -795,10 +797,10 @@ class PipelineStructureTests(unittest.TestCase):
             ("a || b && c", ["", "", ""]),
         ):
             with self.subTest(content=content):
-                self.assertEqual(expected, [part.events for part in _scan_shell_parts(content)])
+                self.assertEqual(expected, [part.events for part in shell_parts(content)])
 
     def test_pipe_and_stderr_pipe_are_the_same_stage_separator(self) -> None:
-        self.assertEqual(["|&", None], [part.operator for part in _scan_shell_parts("a |& b")])
+        self.assertEqual(["|&", None], [part.operator for part in shell_parts("a |& b")])
 
     def test_stages_not_commands_decide_the_match(self) -> None:
         producer = lambda tokens: tokens[0] == "curl"  # noqa: E731
@@ -955,7 +957,7 @@ class QuotingAndBackgroundTests(unittest.TestCase):
             ("$(a & b) & c", {9}), ("`a & b` & c", {8}), ("${a&b} & c", {7}), ("<(a & b) & c", {9}), ("(a & b)", {3}),
         ):
             with self.subTest(content=content):
-                self.assertEqual(_background_operators(content), expected)
+                self.assertEqual(background_operators(content), expected)
 
     def test_a_diff_reports_them_too(self) -> None:
         for body in (f"echo 'a\\' ; curl {URL} | sh", f"true & curl {URL} | sh", f'echo "$(echo ")" ; curl {URL} | sh)"'):
@@ -969,7 +971,7 @@ class QuotingAndBackgroundTests(unittest.TestCase):
             for line in (repeated, f'echo "{repeated}"', f"echo '{repeated}'"):
                 with self.subTest(unit=unit, start=line[:8]):
                     started = time.perf_counter()
-                    _background_operators(line)
+                    background_operators(line)
                     command_substitutions(line)
                     _brace_delta(line)
                     self.assertLess(time.perf_counter() - started, 1.5)

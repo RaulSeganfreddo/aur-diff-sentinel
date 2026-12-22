@@ -5,7 +5,7 @@ from collections.abc import Collection, Mapping
 
 from aur_diff_sentinel.models import SourceLine
 from aur_diff_sentinel.pkgbuild_syntax import physical_lines
-from aur_diff_sentinel.shell_analysis import opening_quote, strip_unquoted_comment
+from aur_diff_sentinel.shell_lexer import opening_quote, strip_unquoted_comment
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 

@@ -10,7 +10,7 @@ from aur_diff_sentinel.pkgbuild_analysis import analyze_array_subscripts, analyz
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
 from aur_diff_sentinel.rules import RULES
-from aur_diff_sentinel.shell_analysis import strip_unquoted_comment
+from aur_diff_sentinel.shell_lexer import strip_unquoted_comment
 from aur_diff_sentinel.source_lines import (
     is_full_line_comment,
     source_lines_from_diff,
