@@ -10,7 +10,7 @@ from aur_diff_sentinel.pkgbuild_analysis import analyze_array_subscripts, analyz
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
 from aur_diff_sentinel.rules import RULES
-from aur_diff_sentinel.shell_analysis import with_semicolons
+from aur_diff_sentinel.shell_analysis import line_readings
 from aur_diff_sentinel.shell_lexer import strip_unquoted_comment
 from aur_diff_sentinel.source_lines import (
     is_full_line_comment,
@@ -50,9 +50,8 @@ def _scan_lines_once(
     for line in lines:
         if is_full_line_comment(line.content):
             continue
-        # A line that leaves out a ``;`` is read as it is and with the ``;``
-        # written; as below, the second reading can only add findings.
-        for content in dict.fromkeys((line.content, with_semicolons(line.content))):
+        # As below, a further reading of the line can only add findings.
+        for content in dict.fromkeys(line_readings(line.content)):
             matcher_line = line if content == line.content else replace(line, content=content)
             code = strip_unquoted_comment(content)
             regex_line = matcher_line if code == content else replace(line, content=code)

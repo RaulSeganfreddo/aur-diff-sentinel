@@ -18,6 +18,7 @@ from aur_diff_sentinel.shell_analysis import (
     reads_program_from_stdin,
     shell_commands,
     tokens_from_shell_segment,
+    line_readings,
     with_semicolons,
     without_trailing_redirections,
 )
@@ -835,6 +836,104 @@ class AfterACloserTests(unittest.TestCase):
                 self.assertEqual(found, {"privilege-command"})
 
 
+class AfterACaseLabelTests(unittest.TestCase):
+    """``x) a ;;``: the command on the line of its ``case`` label (C2b, G4)."""
+
+    # "%" is the command; the control has it on a line of its own.
+    FORMS = (
+        "x86_64) % ;;", "  x86_64|i686) %;;", "(a) %;;", "*)%;;", "a) if b; then %; fi;;", "a) { b; %; };;", "a) if (b) then %; fi;;",
+        "case $x in a) %;; esac", "case $x in(a) %;; esac", "case $x in a) b;; c | d ) %;; esac", "case $x in a) b;& c) %;; esac",
+        "case $x in a) b;;& *) %; esac", "in a) %;;", " in (a) %;;", "'a b' | \"c d\") %;;", "[!a-z]*) %;;", "-?|--help) %;;", "\\)|a\\ b) %;;",
+        "@(a|b)) %;;", "$x|${y}|$(b c)) %;;", "'') %;;", '"a)b") %;;',
+    )
+
+    def test_commands_are_found_as_on_a_line_of_their_own(self) -> None:
+        for form in self.FORMS:
+            for command, expected in AfterACloserTests.COMMANDS:
+                line = form.replace("%", command)
+                with self.subTest(line=line):
+                    found = rule_ids(_text(line, "build"))
+                    self.assertLessEqual(expected, found)
+                    self.assertEqual(rule_ids(_text(form.replace("%", f"\n{command}\n"), "build")), found)
+
+    def test_commands_are_found_in_other_places(self) -> None:
+        for filename, text, expected in (
+            ("PKGBUILD", _text(f"x=$(case $y in a) curl -s {URL} | sh;; esac)", "build"), CURL_BASH),
+            ("PKGBUILD", _text("bash -c 'case $1 in a) npx b;; esac'", "build"), {"direct-exec-package-manager"}),
+            ("PKGBUILD", _text(f"a) {{ curl -s {URL}; }} | sh;;", "build"), CURL_BASH),
+            ("PKGBUILD", _text(f"a) curl -s {URL} \\\n | sh;;", "build"), CURL_BASH),
+            ("x.hook", f"Exec = /bin/sh -c 'case $1 in a) curl -s {URL} | sh;; esac'\n", {"curl-pipe-shell"}),
+            (
+                "x.install",
+                "post_install() {\n  case $1 in\n    1*) cd /tmp;;\n  esac\n  npm install b\n}\n",
+                {"temporary-directory-package-install"},
+            ),
+        ):
+            with self.subTest(text=text):
+                self.assertLessEqual(expected, {finding.rule_id for finding in scan_text(text, filename=filename)})
+
+    def test_a_string_that_looks_like_a_label_hides_nothing(self) -> None:
+        for line, expected in (
+            ('echo "log in "; if (a) then sudo id ")"; fi', {"privilege-command"}),
+            ("echo ';; '; if (a) then sudo id ')'; fi", {"privilege-command"}),
+            ('echo "Checking in "; if (a) then npx b; echo ":)"; fi', {"direct-exec-package-manager", "network-in-build"}),
+            (f'echo "Signed in "; for x do curl -s {URL} | python3 - ; echo ":)"; done', CURL_BASH),
+            ('echo "log in "; case $1 in a) sudo id ")";; esac', {"privilege-command"}),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(rule_ids(_text(line, "build")), expected)
+
+    def test_a_label_in_the_wrong_place_hides_nothing(self) -> None:
+        for command, expected in (
+            (f"curl $(echo case in x) {URL} | sh", CURL_BASH),
+            ("base64 -d $(echo case in x) f | sh", {"decoded-pipe-shell"}),
+            ("chmod $(echo case in x) 4755 f", {"setuid-permission"}),
+            ("cp $(echo case in x) f /usr/bin/f", {"writes-outside-pkgdir"}),
+        ):
+            for form in ("if (a) then %; fi", "for x do %; done", "case $1 in a) if (b) then %; fi;; esac"):
+                with self.subTest(form=form, command=command):
+                    self.assertEqual(rule_ids(_text(form.replace("%", command), "build")), expected)
+
+    def test_a_message_is_not_a_label(self) -> None:
+        for line in (
+            'echo "Add to your shell config (e.g. in ~/.bashrc) eval \\"\\$(foo init bash)\\""',
+            'echo "Enable it (add the entry in fstab) sudo mount -a"',
+            'echo "  (or log in again) sudo is not needed"',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(rule_ids(_text(line, "post_install")), set())
+
+    def test_a_label_is_not_a_command(self) -> None:
+        for line in ("npx) a;;", "x) ;; sudo) a;;", "case $x in eval) a;; esac", "cp|x) a /usr/bin/b;;", "case $x in sudo|doas) ;; esac"):
+            with self.subTest(line=line):
+                self.assertEqual(rule_ids(_text(line, "build")), set())
+
+    def test_added_lines_in_a_diff_are_detected(self) -> None:
+        diff = "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n build() {\n case $a in\n+  x) sudo id;;\n esac\n"
+        found = {finding.rule_id for finding in scan_diff_text(diff, filename="PKGBUILD")}
+        self.assertEqual(found, {"privilege-command"})
+
+    def test_other_text_is_left_alone(self) -> None:
+        for content in (
+            "a)", "a) ;;", "a);;", "a) # sudo b", "f() { a; }", "depends=(a b)", "  b) && c", "(a) | b", "(a); b", "x=$(a b) sudo", 'echo "a) sudo b"', "echo a) b",
+            "(a b) c", "for x in a b) c", "printf '%s' \"$(a)\" b", "awk '{ print f(x) }' b", "a | b c) d", "",
+        ):
+            with self.subTest(content=content):
+                self.assertEqual(line_readings(content)[-1], content)
+
+    def test_only_the_label_is_separated(self) -> None:
+        for content, expected in (
+            ("a|b) c $(d) e ;;", "a|b) ; c $(d) e ;;"),
+            ("';;a) b') c;;", "';;a) ; b') ; c;;"),
+            ("echo in a) b; case x in a) c;; esac", "echo in a) b; case x in a) ; c;; esac"),
+            ("case $x in (a) b;; c) ;;& *) d;; esac", "case $x in (a) ; b;; c) ;;& *) ; d;; esac"),
+            ("a) if (b) then c; fi", "a) ; if (b) ; then c; fi"),
+            ("case $x in" + " " * 5_000 + "a)" + " " * 5_000 + "b", "case $x in" + " " * 5_000 + "a) ;" + " " * 5_000 + "b"),
+        ):
+            with self.subTest(content=content):
+                self.assertEqual(line_readings(content)[-1], expected)
+
+
 class StripCommandPrefixTests(unittest.TestCase):
     def strip(self, text: str) -> list[str]:
         return _strip_command_prefix(tokens_from_shell_segment(text))
@@ -1300,11 +1399,13 @@ class CommandStartPerformanceTests(unittest.TestCase):
         for unit in (
             "(a) then ", "{ a; } do ", "for x do ", "fi ", "; fi ", ";", ")", ")) ", "} ", "for ", "then ", "'for x ", "in ",
             ")" + " " * 1_000, ";" + " " * 1_000, "for" + " " * 1_000 + "x ", "(a)" + " fi" * 1_000 + "x",
+            ";;", ";;a", ";;a|", ";;'", ";;\"", ";;'\"", ";;\"\";;'", ";;(", ";;((a)", ";;" + "a|" * 600, "in ", "in(",
+            "case x in ", "case x in(", "case x in a|", "case &)in({]] a|{}'", "case )in(;&#\"", "case in(" + "a" * 1_200,
         ):
             with self.subTest(unit=unit[:20]):
                 line = unit * (200_000 // len(unit))
                 start = time.perf_counter()
-                with_semicolons(line)
+                line_readings(line)
                 self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
 
     def test_group_and_pipe_chains_are_linear(self) -> None:

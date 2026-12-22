@@ -5,6 +5,7 @@ import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import NamedTuple
 
 from aur_diff_sentinel.shell_lexer import command_substitutions, shell_parts, strip_unquoted_comment
@@ -60,6 +61,39 @@ def with_semicolons(content: str) -> str:
     """
     content = _AFTER_A_CLOSER_RE.sub(lambda match: match[1] + re.sub(r"\s*(\S+)", r" ; \1", match[2]), content)
     return _LOOP_BODY_RE.sub(r"\1 ; ", content)
+
+
+# The label of a ``case`` branch with its command on the same line: ``x86_64 | "arm") a``.
+# It is made of words without nested quotes or parentheses. Only so many characters are tried
+# from each place where one can start, or a hostile line would be read again from every one.
+_CASE_LABEL_START_RE = re.compile(r"(?:^(?:\s*+in(?=[\s(]))?|;[;&]&?|(?P<in>\bin)(?=[\s(]))\s*+")
+_LABEL_WORD = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|\([^()]*\)|[^\s()|;&<>'"\\])++"""
+_CASE_LABEL_RE = re.compile(rf"\(?\s*+{_LABEL_WORD}(?:\s*+\|\s*+{_LABEL_WORD})*+\s*+\)")
+_BRANCH_RE = re.compile(r"\s*+[^\s#;&|)<>]")
+_LONGEST_LABEL = 1_000
+
+
+def after_case_labels(content: str) -> str:
+    """Return ``content`` with a ``;`` after each label: ``x) a ;;`` becomes ``x) ; a ;;``."""
+    ends: set[int] = set()
+    case = re.search(r"\bcase\s", content)
+    for start in _CASE_LABEL_START_RE.finditer(content):
+        if start["in"] and not (case and case.start() < start.start()):
+            continue  # ``echo "(or log in again) sudo …"``
+        label = _CASE_LABEL_RE.match(content, start.end(), start.end() + _LONGEST_LABEL)
+        if label and _BRANCH_RE.match(content, label.end()):
+            ends.add(label.end())
+    return " ;".join(content[start:end] for start, end in pairwise([0, *sorted(ends), len(content)]))
+
+
+def line_readings(content: str) -> tuple[str, str, str]:
+    """Return ``content`` as written, with the missing ``;``, and with one after ``case`` labels too.
+
+    Neither ``;`` follows quotes, so each can stand in a wrong place and split a command.
+    The findings of the three readings add up: one more reading cannot hide a finding.
+    """
+    completed = with_semicolons(content)
+    return content, completed, after_case_labels(completed)
 
 
 def shell_commands(content: str, *, depth: int = 0) -> list[list[str]]:

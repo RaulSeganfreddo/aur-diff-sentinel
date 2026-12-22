@@ -11,7 +11,7 @@ from aur_diff_sentinel.command_analysis import (
     is_js_package_manager_command,
 )
 from aur_diff_sentinel.models import Finding, Severity, SourceLine
-from aur_diff_sentinel.shell_analysis import shell_commands, with_semicolons
+from aur_diff_sentinel.shell_analysis import line_readings, shell_commands
 from aur_diff_sentinel.source_lines import is_full_line_comment
 
 
@@ -22,10 +22,9 @@ def sequence_findings(lines: list[SourceLine]) -> list[Finding]:
         line for line in lines
         if line.execution_context in {"scriptlet", "hook"} and not is_full_line_comment(line.content)
     ]
-    completed = [with_semicolons(line.content) for line in as_written]
 
-    # The directory is followed once per reading, so the second can only add findings.
-    for contents in ([line.content for line in as_written], completed):
+    # The directory is followed once per reading, so a further one can only add findings.
+    for contents in dict.fromkeys(zip(*(line_readings(line.content) for line in as_written))):
         working_directory_by_block: dict[tuple[str | None, str | None, str | None, int | None], str] = {}
         for line, content in zip(as_written, contents):
             block_key = _sequence_block_key(line)
@@ -54,8 +53,6 @@ def sequence_findings(lines: list[SourceLine]) -> list[Finding]:
                         )
                     )
                     seen_temp_package_install.add(block_key)
-        if contents == completed:
-            break
 
     return findings
 

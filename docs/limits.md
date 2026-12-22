@@ -12,8 +12,14 @@ analysis. Manual review is still required.
 - Source, checksum, and dependency comparisons support limited metadata syntax.
 - Some shell constructs can be missed: a diff that changes only one line of a
   multi-line (`\`) command and here-documents.
-- Commands are looked for line by line. One is missed after a `case` pattern (`x) curl …`), after a
-  redirection or `coproc` that comes first, and on the line that closes a string opened on an earlier one.
+- Commands are looked for line by line. One is missed after a redirection or `coproc` that comes first,
+  after `time --`, in a function body without braces (`f() (curl …)`), right against a reserved word
+  (`do(curl …)`), and on the line that closes a string opened on an earlier one. On the line of its
+  `case` label (`x) curl …`) one is found if the label has at most 1,000 characters, no quotes or
+  parentheses in each other and, outside quotes, no `;`, `&`, `<`, `>` or space inside a word
+  (`${x:-a b}`), nor `\'` in `$'…'`, nor `}`, `fi` or `done` right after a parenthesis; inside
+  `"$(case …)"` it is missed, and so can be one that itself holds text that looks like a label
+  (`x) curl $(case … esac) URL | sh`). `source` and `.` are looked for only at the start of a line.
   A `}` that is only an argument (`echo }`) is read as the end of the function, so the rules that
   need to know the function miss what follows. A string that holds a `$(…)` with strings of its own
   (`"$(echo " # ")"`) can be misread when these hold a quote, a `#` or a `;`.
@@ -21,7 +27,9 @@ analysis. Manual review is still required.
   open between backquotes hides the rest of the line. Lines of a here-document or of a string that spans
   several lines are read as commands, so prose with `;` or `&` before a command name can be reported.
   Where Bash needs no `;` (`if (a) then b; fi`) the line is also read with one written there, wherever it
-  stands, so quoted prose such as `"(optional) then sudo …"` can be reported too.
+  stands, so quoted prose such as `"(optional) then sudo …"` can be reported too. So can text
+  that looks like a `case` label (`1) sudo …`): at the start of a line, after `;;` or `;&`, or after an
+  `in` that starts the line or follows the word `case`.
 - A command name held in a variable (`c=curl; $c …`) is not resolved, and some rules miss one that is
   quoted or escaped (`"sudo" …`, `s\udo …`).
 - Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups, a one-line `if … fi` or
@@ -31,8 +39,9 @@ analysis. Manual review is still required.
   from stdin: no argument, or `-` (`--` for `php`), after the few flags the tool
   lists (for example `python3 -u -`). A group
   that is not closed on the same line keeps the line-by-line reading, so `done | sh` on a line of its
-  own is not reported. A pipe after `esac` is not followed back into the `case`, and in a pipe into a
-  group or loop only its first command is checked (`curl … | while read x; do sh; done`). Payloads
+  own is not reported, and a `|` at the end of a line is not followed to the next one. A pipe after
+  `esac` is not followed back into the `case`, and in a pipe into a group or loop only its first
+  command is checked (`curl … | while read x; do sh; done`). Payloads
   nested more than two levels deep are not followed, a here-string word that only
   contains a download (`"x $(curl …)"`) is not read as a script, an interpreter
   given a program (`-c`, `-e`, `-m`, a script path) or an option the tool does not list
