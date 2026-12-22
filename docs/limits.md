@@ -20,13 +20,15 @@ analysis. Manual review is still required.
   An `&` inside `$[…]` or a `[…]` pattern is read as the end of the command, and a `$(`, `${` or `"` left
   open between backquotes hides the rest of the line. Lines of a here-document or of a string that spans
   several lines are read as commands, so prose with `;` or `&` before a command name can be reported.
-- Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups,
+- Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups, a one-line `if … fi` or
+  `for`/`while`/`until`/`select` loop piped into a shell (`for …; do curl …; done | sh`),
   `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell. `python`,
   `perl`, `ruby`, `node` and `php` count as shells only when they read their program
   from stdin: no argument, or `-` (`--` for `php`), after the few flags the tool
   lists (for example `python3 -u -`). A group
-  that is not closed on the same line keeps the line-by-line reading, a pipe after `done`, `fi` or
-  `esac` is not followed back into the loop or condition (`for …; do curl …; done | sh`), payloads
+  that is not closed on the same line keeps the line-by-line reading, so `done | sh` on a line of its
+  own is not reported. A pipe after `esac` is not followed back into the `case`, and in a pipe into a
+  group or loop only its first command is checked (`curl … | while read x; do sh; done`). Payloads
   nested more than two levels deep are not followed, a here-string word that only
   contains a download (`"x $(curl …)"`) is not read as a script, an interpreter
   given a program (`-c`, `-e`, `-m`, a script path) or an option the tool does not list

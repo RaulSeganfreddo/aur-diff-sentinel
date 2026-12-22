@@ -41,6 +41,7 @@ class LineReaderTests(unittest.TestCase):
             ("a; b & c && d || e | f |& g", [("a", ";"), ("b", "&"), ("c", "&&"), ("d", "||"), ("e", "|"), ("f", "|&"), ("g", None)]),
             ("a ';' b \"&&\" c \\| d", [("a ';' b \"&&\" c \\| d", None)]),
             (";; a ;", [("a", ";")]),
+            ("function \"a b\" { c; }; for 'd e'", [("function \"a b\" { c", ";"), ("}", ";"), ("for 'd e'", None)]),
             ("a ||&>f b", [("a", "||"), ("&>f b", None)]),
             ("", []),
         ):

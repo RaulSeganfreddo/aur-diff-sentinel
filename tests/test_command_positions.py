@@ -57,6 +57,74 @@ A2_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     (f'bash <<< "$(curl -s {URL})"', "build", CURL_BASH, set()),
 ]
 
+# A pipe out of an ``if`` or a loop (C2b, L1).
+_CURL = f"curl -s {URL}"
+COMPOUND_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
+    (line, "build", CURL_BASH, set())
+    for line in (
+        f"for i in 1; do {_CURL}; done | bash",
+        f"for i in 1; do {_CURL} & done | bash",
+        f"for ((i=0;i<1;i++)); do {_CURL}; done |& bash",
+        f"select i in 1; do {_CURL}; done | tee log | bash",
+        f"while true; do {_CURL}; break; done 2>/dev/null | bash",
+        f"until {_CURL}; do :; done | bash",
+        f"if true; then {_CURL}; fi | bash",
+        f"if true; then {_CURL} & fi | bash",
+        f"if false; then :; elif true; then :; else {_CURL}; fi | bash",
+        f"for i in 1; do if true; then {_CURL}; fi; done | bash",
+        f"for i in 1; do if true; then {_CURL}; fi done | bash",
+        f"for i in 1; do ({_CURL}) done | bash",
+        f"for i in 1; do {{ {_CURL}; }} done | bash",
+        f"{{ for i in 1; do {_CURL}; done | bash; }}",
+        f"{_CURL} | for i in 1; do cat; done | bash",
+        f"for i in 1; do {_CURL}; 'done'; done | bash",
+        f"! time -p for i in 1; do {_CURL}; done | bash",
+        f"f() {{ if true; then {_CURL}; fi | bash; }}",
+        f"x=$(for i in 1; do {_CURL}; done | bash)",
+        f"bash -c 'for i in 1; do {_CURL}; done | bash'",
+        # The loop starts on an earlier line.
+        f"do {_CURL}; done | bash",
+        f"then {_CURL}; fi | bash",
+        # A word that only looks like a start must not hide the group around it.
+        f"{{ (true) for; {_CURL}; }} | bash",
+        f"{{ case x in if) :;; esac; {_CURL}; }} | bash",
+        f"{{ for i in 1; {_CURL}; }} | bash",
+        # After ``]]`` and ``esac`` no ``;`` is needed, and neither they nor what is in them start anything.
+        f"for i in 1; do {_CURL}; [[ -f x ]] done | bash",
+        f"for i in 1; do {_CURL}; [[ (-f x)]] done | bash",
+        f"for i in 1; do {_CURL}; [[ a || if ]]; done | bash",
+        f"for i in 1; do {_CURL}; case x in x) :;; esac done | bash",
+        f"for i in 1; do {_CURL}; case x in a|if) :;; for ) :;; esac; done | bash",
+        f"for i in 1; do {_CURL}; case x in x) :;; done) :;; esac; done | bash",
+        f"for i in 1; do {_CURL}; echo {{ if x; done | bash",
+        f"for i in 1; do {_CURL}; echo }} if x; done | bash",
+        f"for i in 1; do {_CURL}; a=() if x; done | bash",
+        f"for i in 1; do {_CURL}; [[ -n x ]]>/dev/null; done | bash",
+        f"if [[ -n x ]]</dev/null; then {_CURL}; fi | bash",
+        f"for i in 1; do {_CURL}; echo a >| if; done | bash",
+        f"for i in 1; do {_CURL}; echo a >| [[ ; done | bash",
+        f"for i in 1; do {_CURL}; f () [[ a || if ]]; done | bash",
+        f"for i in 1; do {_CURL}; f-g() [[ a || if ]]; done | bash",
+        f"for i in 1; do {_CURL}; coproc [[ a || if ]]; done | bash",
+        f"for i in 1; do {_CURL}; echo $(( (if > 1) )); done | bash",
+        f"for i in 1; do {_CURL}; case x in [[ ) :;; esac; done | bash",
+        # Found before loops were read: they must not hide the groups around them.
+        f"(if true; then [[ 1 ]] fi; {_CURL} | bash)",
+        f"(for i in 1; do [[ 1 ]] done; {_CURL} | bash)",
+        f"([[ a || for ]]; {_CURL} | bash)",
+        f"(if x; then case a in (b) ;; esac fi; {_CURL} | bash)",
+        f"(for i in 1; do [[ a || for ]]; done | {_CURL} | bash)",
+        f"{_CURL} | {{ case x in x) if (true) then (cat) fi | bash;; esac; }}",
+        f"{_CURL} | {{ echo a >| done | bash; }}",
+        f'echo >| function "a b"; {_CURL} | bash',
+        f': ${{x:-;function "a b"}}; {_CURL} | bash',
+        f"function 'a b' {{ :; }}; {_CURL} | bash",
+        f"dash -c 'time() {{ {_CURL} | sh; }}; time'",
+        f"for i in 1; do {_CURL}; (true)done | bash",
+    )
+]
+COMPOUND_ROWS.append(("for i in 1; do echo eA== | base64 -d; done | sh", "build", {"decoded-pipe-shell"}, set()))
+
 # Plan rows 15-18 (split package functions, pkgver(), verify()) and variants.
 A3_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     ("cp x /usr/bin/x", "package_foo", {"writes-outside-pkgdir"}, set()),
@@ -213,6 +281,7 @@ A6B_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
 POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     *PLAN_ROWS,
     *A2_ROWS,
+    *COMPOUND_ROWS,
     *A3_ROWS,
     *A4_ROWS,
     *A5_ROWS,
@@ -289,6 +358,26 @@ POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
 ]
 
 FALSE_POSITIVE_ROWS: list[tuple[str, str | None, set[str]]] = [
+    *(
+        (line, "build", {"curl-pipe-shell"})
+        for line in (
+            f"for i in 1; do {_CURL} -o f; done; echo a | bash",
+            f"for i in 1; do {_CURL} -o f; done && echo a | bash",
+            f"if true; then {_CURL} -o f; fi; ls | bash",
+            f"{_CURL} -o f; for i in 1; do echo a; done | bash",
+            f"{_CURL} -o f; if true; then echo a; fi | bash",
+            f"{_CURL} -o f; echo done | bash",
+            f"{_CURL} -o f; echo a fi | bash",
+            f"{_CURL} -o f; 'done' | bash",
+            f"{_CURL} -o f; done=1 fi-x | bash",
+            f"for i in 1; do {_CURL}; done | tee log",
+            f"{_CURL} -o f; for i in 1; do case $i in 1) :;; esac; done | bash",
+            f"{_CURL} -o f; for i in 1; do echo }}; done | bash",
+            f"{_CURL} -o f; case $a in x) for i in 1; do echo a; done | bash;; esac",
+            f"{_CURL} -o f; f() for i in 1; do echo a; done | bash",
+            f"for i in done; do echo 'curl {URL}; done'; done | bash",
+        )
+    ),
     (f'echo "then curl -s {URL} | bash"', "build", CURL_BASH),
     ("# then sudo rm -rf /", "build", {"privilege-command"}),
     ("[[ ! -f x ]] && echo none", "build", {"privilege-command", "eval-used", "curl-pipe-shell"}),
@@ -435,7 +524,7 @@ class CommandPositionTests(unittest.TestCase):
                 self.assertFalse(forbidden & rule_ids(_text(line, function)))
 
     def test_added_lines_in_a_diff_are_detected(self) -> None:
-        rows = [row for row in (*PLAN_ROWS, *A2_ROWS, *A5_ROWS, *A6_ROWS, *A6B_ROWS) if row[1] == "build"]
+        rows = [row for row in (*PLAN_ROWS, *A2_ROWS, *COMPOUND_ROWS, *A5_ROWS, *A6_ROWS, *A6B_ROWS) if row[1] == "build"]
         for line, _function, expected, _forbidden in rows:
             diff = (
                 "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n"
@@ -550,7 +639,7 @@ class CommandPositionUpdateTests(TempRootTestCase):
         for line, expected in (
             ("if true; then sudo rm -rf /; fi", {"privilege-command"}),
             (f"for i in 1; do curl -s {URL} | bash; done", CURL_BASH),
-            *((row[0], row[2]) for row in A2_ROWS),
+            *((row[0], row[2]) for row in (*A2_ROWS, *COMPOUND_ROWS[:7])),
         ):
             with self.subTest(line=line):
                 self.assertLessEqual(expected, self._review(line))
@@ -795,6 +884,19 @@ class PipelineStructureTests(unittest.TestCase):
             ('echo "( ) { }" \\( \\)', [""]),
             ("a |& b", ["", ""]),
             ("a || b && c", ["", "", ""]),
+            ("for x in done; do a; done | b", ["[", "", "]", ""]),
+            ("while a; do if b; then c; fi done", ["[", "[", "", "]]"]),
+            ("{ ! time -p until (if a; fi) done; }", ["{[G[", "])]", "}"]),
+            ("echo if; x=1 done; 'fi'; do\"ne\"; done-x; \\fi; iffy", [""] * 7),
+            ("$(a) done; (a) done", ["O)", "G)]"]),
+            ("{ a; } done", ["{", "}]"]),
+            ("[[ a && if ]] fi; [[ a ]]b done", ["", "]", ""]),
+            ("do(a)done; a >| fi", ["O)]", "", ""]),
+            ("case a in if) b;; if | c) d;; esac done", [")", "", ")", "]"]),
+            ("f() { if a; }", ["O){[", "}"]),
+            ("function f { if a; }", ["{[", "}"]),
+            ("a=() if b; echo { if c; echo } if d", ["O)", "{", "}"]),
+            ("for if in a; do b; done", ["[", "", "]"]),
         ):
             with self.subTest(content=content):
                 self.assertEqual(expected, [part.events for part in shell_parts(content)])
@@ -1023,6 +1125,14 @@ class CommandStartPerformanceTests(unittest.TestCase):
             "curl |& " * 100_000 + "bash",
             "$(" * 100_000 + "curl|bash",
             "(" + " " * 200_000 + "x",
+            "if " * 100_000 + "curl | bash",
+            "for x; do " * 50_000 + "curl; " + "done; " * 50_000 + "done | bash",
+            "(if a; " * 50_000 + ") | bash",
+            ("time" + " " * 1_000) * 200 + "curl | bash",
+            ("if" + " " * 1_000) * 200 + "curl | bash",
+            "[[ ]] " * 50_000 + "curl | bash",
+            "do(" * 100_000 + "curl | bash",
+            "(do" * 100_000 + "curl | bash",
         ):
             with self.subTest(prefix=line[:8]):
                 start = time.perf_counter()

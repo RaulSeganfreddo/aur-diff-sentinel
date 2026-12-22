@@ -7,6 +7,7 @@ lines are read by :mod:`aur_diff_sentinel.pkgbuild_syntax`.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import NamedTuple
 
@@ -81,11 +82,22 @@ def strip_unquoted_comment(content: str) -> str:
     return content
 
 
+# Unquoted words after which Bash still reads a reserved word. ``for`` and ``select``
+# are followed by a name instead, and ``[[`` by a test up to its ``]]``. Before ``)``
+# or ``|``, a word that would start one of them is a ``case`` pattern.
+_COMMAND_WORD_RE = re.compile(
+    r"(?:(?:(?P<open>if|while|until|(?P<name>for|select))|(?P<test>\[\[))(?!\s*[)|])|(?P<close>fi|done)"
+    r"|then|elif|else|do|esac|coproc|function\s+[^\s;&|()<>]+|time(?:\s+-p)?|!)(?=[\s;&|()<>]|$)"
+)
+_FUNCTION_PARENS_RE = re.compile(r"[^=$<>@?*+!(]\(\)")  # not ``a=()``, ``$()`` or a pattern
+
+
 class ShellPart(NamedTuple):
     segment: str
     operator: str | None
     # Unquoted group markers in order: "G" group ``(``, "O" other ``(`` (``$(``,
-    # ``<(``, arrays), ")" a closing paren, "{" and "}" standalone braces.
+    # ``<(``, arrays), ")" a closing paren, "{" and "}" standalone braces, "[" a
+    # word that starts an ``if`` or a loop and "]" the ``fi`` or ``done`` that ends it.
     events: str
 
 
@@ -97,7 +109,12 @@ def shell_parts(content: str) -> list[ShellPart]:
     parts: list[ShellPart] = []
     events: list[str] = []
     start = 0
+    # Where a reserved word would be read as one. A place taken for one by mistake can hide the end
+    # of a loop (``echo { if x``), a place missed cannot: ``done`` then ends all that comes before it.
+    command_start = 0
+    in_test = False  # between ``[[`` and ``]]``, which hold no reserved words
     last_paren = (-2, "O")  # (index, kind) of the previous unquoted "("
+    open_parens: list[str] = []
     background = background_operators(content) if "&" in content else frozenset()
 
     def end_part(end: int, operator: str | None) -> None:
@@ -114,8 +131,31 @@ def shell_parts(content: str) -> list[ShellPart]:
             operator = char if char in {";", "|"} or index in background else ""
         if operator:
             end_part(index, operator)
-            start = reader.index = index + len(operator)
+            start = command_start = reader.index = index + len(operator)
+            if operator == "|" and content[index - 1 : index] == ">":
+                command_start = -1  # ``>|`` is followed by a file name
             continue
+        if in_test:
+            if (
+                content.startswith("]]", index)
+                and (content[index - 1].isspace() or content[index - 1] == ")")
+                and (index + 2 == len(content) or content[index + 2].isspace() or content[index + 2] in ";&|)<>")
+            ):
+                in_test = False
+                command_start = index + 2
+        at_command = index == command_start and not in_test
+        if at_command:
+            if char.isspace():
+                command_start = index + 1
+            elif word := _COMMAND_WORD_RE.match(content, index):
+                if word["open"]:
+                    events.append("[")
+                elif word["close"]:
+                    events.append("]")
+                in_test = word["test"] is not None
+                if not word["name"]:
+                    command_start = word.end()  # the reader does not jump: a name can hold a quote
+                continue
         previous = content[index - 1] if index else ""
         following = content[index + 1] if index + 1 < len(content) else ""
         if char == "(":
@@ -126,17 +166,26 @@ def shell_parts(content: str) -> list[ShellPart]:
             else:
                 kind = "O"
             last_paren = (index, kind)
+            open_parens.append("G" if at_command else kind)  # ``do(a)done``
             events.append(kind)
+            if at_command:
+                command_start = index + 1
         elif char == ")":
             events.append(")")
+            if not open_parens or open_parens.pop() == "G" or _FUNCTION_PARENS_RE.match(content, index - 2):
+                command_start = index + 1  # after a ``case`` pattern, a group or ``name()``
         elif char == "{" and (previous == "" or previous.isspace() or previous in ";&|(") and (
             following == "" or following.isspace()
         ):
             events.append("{")
+            if at_command:
+                command_start = index + 1
         elif char == "}" and (previous == "" or previous.isspace() or previous in ";&|)") and (
             following == "" or following.isspace() or following in ";&|)"
         ):
             events.append("}")
+            if at_command:
+                command_start = index + 1
     end_part(len(content), None)
     return parts
 

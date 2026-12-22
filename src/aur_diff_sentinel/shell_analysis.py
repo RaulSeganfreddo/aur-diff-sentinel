@@ -95,28 +95,36 @@ def pipeline_feeds(
     """Return whether a ``producer`` command feeds a later ``consumer`` through a pipe.
 
     A pipeline is a chain of stages joined by ``|`` or ``|&``. A stage is one
-    command or a whole group, ``{ a; b; }`` or ``( a && b )``: every command of
-    a group counts as a producer of that stage. A producer in an earlier stage
+    command or a whole group, ``{ a; b; }``, ``( a && b )``, ``if ... fi`` or a
+    loop up to its ``done``: every command of a group counts as a producer of
+    that stage. A ``fi`` or ``done`` whose start is not in ``content`` ends a
+    group that holds all that comes before it. A producer in an earlier stage
     matches a consumer in any later stage. ``-c`` payloads and ``$( )`` / ``<( )``
     payloads are also searched as pipelines of their own, with the same depth
     limit as :func:`shell_commands`. Groups are tracked with an explicit stack,
     so nesting depth costs memory, never recursion, and the work stays linear.
     Only groups change the reading of a stage: a substitution or a stray paren
     never hides the words that follow it, and a group that is never closed
-    simply leaves the flat, part-by-part reading.
+    simply leaves the flat, part-by-part reading. Conditions and loops are kept
+    apart from the other groups and only add to what those find, so a word
+    misread as ``if`` or ``done`` hides nothing that they find.
     """
     if depth > 2:
         return False
     content = strip_unquoted_comment(_exec_value(content))
     pending = False  # an earlier stage of the current pipeline contains a producer
     frames: list[_GroupFrame] = []
-    for part in shell_parts(content):
+    compounds: list[tuple[int, bool]] = []  # open conditions and loops: first part, saved pending
+    last_producer = -1  # the last part that is a producer
+    for number, part in enumerate(shell_parts(content)):
         events = part.events
         # Openers sit before the command they enclose; substitutions and closers after it.
         for event in events:
             if event in "G{":
                 frames.append(_GroupFrame("group" if event == "G" else "brace", pending))
-        after = events.translate({ord("G"): None, ord("{"): None})
+            elif event == "[":
+                compounds.append((number, pending))
+        after = events.translate({ord("G"): None, ord("{"): None, ord("["): None})
         tokens = _strip_command_prefix(tokens_from_shell_segment(part.segment))
         is_producer = False
         if tokens and ")" in after and frames and frames[-1].kind == "group":
@@ -134,14 +142,20 @@ def pipeline_feeds(
                 payload, producer, consumer, depth=depth + 1
             ):
                 return True
-            if is_producer and frames:
-                frames[-1].has_producer = True
+            if is_producer:
+                last_producer = number
+                if frames:
+                    frames[-1].has_producer = True
         piped = part.operator in _PIPE_OPERATORS
         pending = (pending or is_producer) if piped else False
         closed: _GroupFrame | None = None  # the last group that this part closed
+        compound_feeds = False  # whether the last condition or loop that it closed has a producer
         for event in after:
             if event == "O":
                 frames.append(_GroupFrame("other", pending))
+            elif event == "]":
+                first, saved_pending = compounds.pop() if compounds else (0, False)
+                compound_feeds = saved_pending or last_producer >= first
             elif (event == ")" and frames and frames[-1].kind != "brace") or (
                 event == "}" and frames and frames[-1].kind == "brace"
             ):
@@ -154,6 +168,8 @@ def pipeline_feeds(
         if closed is not None and piped:
             # The group is one stage of the pipeline that this part's pipe continues.
             pending = closed.saved_pending or closed.has_producer
+        if compound_feeds and piped:
+            pending = True
     for substitution in command_substitutions(content):
         if pipeline_feeds(substitution, producer, consumer, depth=depth + 1):
             return True
