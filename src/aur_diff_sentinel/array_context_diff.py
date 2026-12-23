@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from difflib import SequenceMatcher
-from functools import lru_cache
 from itertools import accumulate
 
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
@@ -23,14 +22,13 @@ CONTEXT_LINES = 3
 Entry = tuple[str, int | None, int | None, str]
 
 
-def array_context_diff(
+def array_context_diffs(
     diff_text: str,
     old_texts: Mapping[str, str],
     new_texts: Mapping[str, str],
-    *,
-    reader: ArrayReader = ArrayReader.LEGACY,
-) -> tuple[str | None, list[str]]:
-    """Rebuild the PKGBUILD part of ``diff_text`` with whole array assignments in context.
+    readers: Sequence[ArrayReader],
+) -> tuple[dict[ArrayReader, str], list[str]]:
+    """Rebuild the PKGBUILD part of ``diff_text`` with whole array assignments in context, once per reader.
 
     The normal 3-line context hides the opener of a long multi-line array when a
     value in its middle changes, so array analysis would never see the
@@ -38,25 +36,29 @@ def array_context_diff(
     side, to cover every complete array assignment that contains a changed line
     (and only those, not the whole file or arrays that merely share its context). Line numbers stay real old/new file line numbers.
 
-    ``reader`` decides where each array assignment ends, so each reader needs its own view.
+    A reader decides where each array assignment ends, so each needs its own view.
 
     ``old_texts`` and ``new_texts`` map diff file names to their full text. The
-    result contains only PKGBUILD files and is meant for array analysis alone.
-    ``None`` with an error is returned if a text needed for that is missing, so
+    views contain only PKGBUILD files and are meant for array analysis alone.
+    No view but an error is returned if a text needed for them is missing, so
     the caller keeps the plain diff and reports analysis as incomplete.
     """
     files = dict.fromkeys(line.file for line in iter_diff_lines(diff_text) if is_pkgbuild(line.filename))
-    sections: list[str] = []
+    sections: dict[ArrayReader, list[str]] = {reader: [] for reader in readers}
     errors: list[str] = []
     for file in files:
         old_text = _text_for(file.old_filename, old_texts, "baseline", errors)
         new_text = _text_for(file.new_filename, new_texts, "candidate", errors)
         if old_text is None or new_text is None:
             continue
-        sections.extend(_file_section(file, old_text, new_text, reader))
+        # The slow part, and the same for every reader.
+        entries = _aligned_entries(old_text, new_text)
+        for reader in readers:
+            shown = _shown_entries(entries, old_text, new_text, reader)
+            sections[reader].extend(_file_section(file, entries, shown))
     if errors:
-        return None, errors
-    return ("\n".join(sections) if sections else None), []
+        return {}, errors
+    return {reader: "\n".join(lines) for reader, lines in sections.items() if lines}, []
 
 
 def effective_array_changes(
@@ -80,7 +82,7 @@ def effective_array_changes(
     numbers. Function bodies are not told apart: an assignment counts in file
     order wherever it is.
 
-    Files whose text is missing are left out: ``array_context_diff`` reports them.
+    Files whose text is missing are left out: ``array_context_diffs`` reports them.
     """
     files = dict.fromkeys(line.file for line in iter_diff_lines(diff_text) if is_pkgbuild(line.filename))
     changes: list[DiffArrays] = []
@@ -148,12 +150,8 @@ def _text_for(
     return text
 
 
-def _file_section(file: DiffFile, old_text: str, new_text: str, reader: ArrayReader) -> list[str]:
-    entries = _aligned_entries(old_text, new_text)
-    hunks = _render_hunks(
-        entries,
-        _shown_entries(entries, old_text, new_text, reader),
-    )
+def _file_section(file: DiffFile, entries: tuple[Entry, ...], shown: list[bool]) -> list[str]:
+    hunks = _render_hunks(entries, shown)
     if not hunks:
         return []
     return [
@@ -163,14 +161,6 @@ def _file_section(file: DiffFile, old_text: str, new_text: str, reader: ArrayRea
     ]
 
 
-def forget_aligned_texts() -> None:
-    """Drop the cached alignments once every reader has seen a package's files."""
-    _aligned_entries.cache_clear()
-
-
-# Every reader view of a file pair aligns the same lines: keep the last few
-# alignments so difflib runs once per pair, not once per reader.
-@lru_cache(maxsize=4)
 def _aligned_entries(old_text: str, new_text: str) -> tuple[Entry, ...]:
     """List every line as (tag, old index, new index, text) in diff order."""
     # Same comparison as the cached diff (``unified_diff_dirs``), so changed lines agree.

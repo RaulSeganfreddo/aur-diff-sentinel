@@ -10,10 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aur_diff_sentinel.array_context_diff import (
-    _aligned_entries,
-    array_context_diff,
+    array_context_diffs,
     effective_array_changes,
-    forget_aligned_texts,
 )
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
@@ -1985,7 +1983,7 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         self.assertFalse(result.reviews[0].baseline_refreshed)
         self.assertEqual(cache.baseline_version("example-bin"), "1.0-1")
 
-    def test_array_context_diff_widens_only_changed_arrays_with_real_line_numbers(self) -> None:
+    def test_array_context_diffs_widen_only_changed_arrays_with_real_line_numbers(self) -> None:
         old = self.pkgbuild("1.0", tail=self.DECOY_TAIL)
         new = self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 4, "'x.tar.gz'"), tail=self.DECOY_TAIL)
         old_dir, new_dir = self.root / "old", self.root / "new"
@@ -1994,10 +1992,10 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
             (directory / "PKGBUILD").write_text(text, encoding="utf-8")
         plain, _errors = unified_diff_dirs(old_dir, new_dir)
 
-        extended, errors = array_context_diff(plain, {"PKGBUILD": old}, {"PKGBUILD": new})
+        views, errors = array_context_diffs(plain, {"PKGBUILD": old}, {"PKGBUILD": new}, [ArrayReader.LEGACY])
 
         self.assertEqual(errors, [])
-        assert extended is not None
+        extended = views[ArrayReader.LEGACY]
         changes = [line for line in extended.splitlines() if line[:1] in "+-" and line[:3] not in {"+++", "---"}]
         self.assertEqual(
             changes,
@@ -2019,7 +2017,7 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
         self.assertNotIn("optdepends=(", extended)
         self.assertNotIn("unused()", extended)
 
-    def test_array_context_diff_compares_a_file_pair_once_for_all_readers(self) -> None:
+    def test_array_context_diffs_compare_a_file_pair_once_for_all_readers(self) -> None:
         old = self.pkgbuild("1.0")
         new = self.pkgbuild("1.1", sources=self.replaced(self.SOURCES, 4, "'x.tar.gz'"))
         old_dir, new_dir = self.root / "old", self.root / "new"
@@ -2027,20 +2025,48 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
             directory.mkdir()
             (directory / "PKGBUILD").write_text(text, encoding="utf-8")
         plain, _errors = unified_diff_dirs(old_dir, new_dir)
-        _aligned_entries.cache_clear()
 
         with patch("aur_diff_sentinel.array_context_diff.SequenceMatcher", wraps=SequenceMatcher) as matcher:
-            views = [
-                array_context_diff(plain, {"PKGBUILD": old}, {"PKGBUILD": new}, reader=reader)
-                for reader in ArrayReader
-            ]
+            views, errors = array_context_diffs(plain, {"PKGBUILD": old}, {"PKGBUILD": new}, list(ArrayReader))
 
         self.assertEqual(matcher.call_count, 1)
-        self.assertTrue(all(errors == [] and text is not None for text, errors in views))
-        forget_aligned_texts()
-        self.assertEqual(_aligned_entries.cache_info().currsize, 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(list(views), list(ArrayReader))
 
-    def test_array_context_diff_reports_missing_text_instead_of_dropping_it(self) -> None:
+    def test_array_context_diffs_end_an_array_where_each_reader_does(self) -> None:
+        whole, cut = "@@ -1,10 +1,10 @@", "@@ -5,6 +5,6 @@"
+        cases = {
+            # A comment that holds ")": the legacy reading ends the array there.
+            "source=(a # )": {ArrayReader.LEGACY: cut, ArrayReader.BASH: whole, ArrayReader.BASH_COMMANDS: whole},
+            # An array after another command: only the reading of command positions opens it.
+            "true; source=(": {ArrayReader.LEGACY: cut, ArrayReader.BASH: cut, ArrayReader.BASH_COMMANDS: whole},
+        }
+        for opener, expected in cases.items():
+            old = "\n".join([opener, *(f"  v{n}" for n in range(8)), ")", ""])
+            new = old.replace("v6", "w6")
+            plain = "".join(
+                difflib.unified_diff(old.splitlines(True), new.splitlines(True), "a/PKGBUILD", "b/PKGBUILD")
+            )
+            with self.subTest(opener=opener):
+                views, errors = array_context_diffs(plain, {"PKGBUILD": old}, {"PKGBUILD": new}, list(ArrayReader))
+
+                self.assertEqual(errors, [])
+                self.assertEqual({reader: view.splitlines()[2] for reader, view in views.items()}, expected)
+
+    def test_array_context_diffs_give_no_view_when_one_file_is_missing(self) -> None:
+        plain = "".join(
+            f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-pkgver=1\n+pkgver=2\n" for name in ("PKGBUILD", "sub/PKGBUILD")
+        )
+        old = {"PKGBUILD": "pkgver=1\n", "sub/PKGBUILD": "pkgver=1\n"}
+        new = {"PKGBUILD": "pkgver=2\n", "sub/PKGBUILD": "pkgver=2\n"}
+
+        views, errors = array_context_diffs(plain, old, new, list(ArrayReader))
+        self.assertEqual((list(views), errors), (list(ArrayReader), []))
+
+        views, errors = array_context_diffs(plain, old, {"PKGBUILD": new["PKGBUILD"]}, list(ArrayReader))
+        self.assertEqual((views, len(errors)), ({}, 1))
+
+    def test_array_context_diffs_report_missing_text_instead_of_dropping_it(self) -> None:
         old = self.pkgbuild("1.0")
         new = self.pkgbuild("1.1")
         old_dir, new_dir = self.root / "old", self.root / "new"
@@ -2049,9 +2075,9 @@ class LongArrayUpdateReviewTests(TempRootTestCase):
             (directory / "PKGBUILD").write_text(text, encoding="utf-8")
         plain, _errors = unified_diff_dirs(old_dir, new_dir)
 
-        extended, errors = array_context_diff(plain, {"PKGBUILD": old}, {})
+        views, errors = array_context_diffs(plain, {"PKGBUILD": old}, {}, list(ArrayReader))
 
-        self.assertIsNone(extended)
+        self.assertEqual(views, {})
         self.assertEqual(len(errors), 1)
         # The effective view skips the file: the error above already blocks the review.
         self.assertEqual(effective_array_changes(plain, {"PKGBUILD": old}, {}), ())
@@ -2733,10 +2759,11 @@ class SourceUrlMergeRegressionTests(TempRootTestCase):
 
         self.assert_both_modes(old, old + "md5sums=()\n", [], self.CHECKSUM_PREFIXES)
 
-    def test_package_review_does_not_keep_aligned_texts(self) -> None:
-        self.results("pkgver=1\nsource=('a')\n", "pkgver=2\nsource=('b')\n")
+    def test_package_review_compares_a_file_pair_once(self) -> None:
+        with patch("aur_diff_sentinel.array_context_diff.SequenceMatcher", wraps=SequenceMatcher) as matcher:
+            self.results("pkgver=1\nsource=('a')\n", "pkgver=2\nsource=('b')\n")
 
-        self.assertEqual(_aligned_entries.cache_info().currsize, 0)
+        self.assertEqual(matcher.call_count, 1)
 
     def test_unquoted_continued_array_keeps_its_first_line_in_the_legacy_reading(self) -> None:
         # The legacy reading used to drop the words before " \\", so the

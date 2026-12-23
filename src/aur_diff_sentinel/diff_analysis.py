@@ -39,7 +39,7 @@ def analyze_source_diff(
 
     ``array_texts`` optionally maps an array reader to a second view of the same
     PKGBUILD changes with whole changed arrays in context (see
-    ``array_context_diff``), built with that reader's array extents. Its array
+    ``array_context_diffs``), built with that reader's array extents. Its array
     findings are added to those of ``text``, never substituted for them: the
     array rules merge every assignment they can see, so a wider view alone
     could hide what the plain diff reports. Every other check reads ``text``.

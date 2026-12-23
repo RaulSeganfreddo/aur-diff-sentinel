@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from aur_diff_sentinel.array_context_diff import array_context_diff, effective_array_changes, forget_aligned_texts
+from aur_diff_sentinel.array_context_diff import array_context_diffs, effective_array_changes
 from aur_diff_sentinel.cache import (
     MAX_METADATA_SCAN_BYTES,
     AurCache,
@@ -21,8 +21,7 @@ from aur_diff_sentinel.cache import (
 )
 from aur_diff_sentinel.metadata_diff import analyze_metadata_tree_changes
 from aur_diff_sentinel.models import Finding, dedupe_findings
-from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
-from aur_diff_sentinel.pkgbuild_syntax import ArrayReader, array_readers
+from aur_diff_sentinel.pkgbuild_syntax import array_readers
 from aur_diff_sentinel.provider import AurUpdate, is_aur_package, installed_version
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.unified_diff import iter_diff_files
@@ -320,21 +319,12 @@ def _review_metadata_changes(
     if diff_text:
         new_texts = _new_texts_from_latest_dir(diff_text, latest_dir)
         old_texts = _old_texts_from_baseline_dir(diff_text, cache.baseline_dir(package))
-        array_diff_texts: dict[ArrayReader, str] = {}
-        effective_arrays: dict[ArrayReader, tuple[DiffArrays, ...]] = {}
-        try:
-            for reader in array_readers(*old_texts.values(), *new_texts.values()):
-                array_diff_text, array_errors = array_context_diff(
-                    diff_text, old_texts, new_texts, reader=reader
-                )
-                errors = [*errors, *array_errors]
-                if array_diff_text is not None:
-                    array_diff_texts[reader] = array_diff_text
-                effective_arrays[reader] = effective_array_changes(
-                    diff_text, old_texts, new_texts, reader=reader
-                )
-        finally:
-            forget_aligned_texts()
+        readers = array_readers(*old_texts.values(), *new_texts.values())
+        array_diff_texts, array_errors = array_context_diffs(diff_text, old_texts, new_texts, readers)
+        errors = [*errors, *array_errors]
+        effective_arrays = {
+            reader: effective_array_changes(diff_text, old_texts, new_texts, reader=reader) for reader in readers
+        }
         findings = scan_diff_text(
             diff_text,
             scriptlet_files=scriptlet_files,
