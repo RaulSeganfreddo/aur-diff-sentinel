@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 
+from aur_diff_sentinel.array_context_diff import ArrayView
 from aur_diff_sentinel.dependency_diff import (
     dedupe_srcinfo_dependency_findings,
     find_dependency_changes,
@@ -32,25 +33,19 @@ def analyze_source_diff(
     text: str,
     *,
     is_aur_package: Callable[[str], bool] | None = None,
-    array_texts: Mapping[ArrayReader, str] | None = None,
-    effective_arrays: Mapping[ArrayReader, Sequence[DiffArrays]] | None = None,
+    array_views: Mapping[ArrayReader, ArrayView] | None = None,
 ) -> list[Finding]:
     """Analyze a source diff.
 
-    ``array_texts`` optionally maps an array reader to a second view of the same
-    PKGBUILD changes with whole changed arrays in context (see
-    ``array_context_diffs``), built with that reader's array extents. Its array
-    findings are added to those of ``text``, never substituted for them: the
-    array rules merge every assignment they can see, so a wider view alone
-    could hide what the plain diff reports. Every other check reads ``text``.
-    For a reader without such a view, the findings of ``text`` read with
-    arrays cut by the end of a hunk (``collect_diff_arrays(partial=True)``)
-    are added in the same way.
-
-    ``effective_arrays`` optionally maps an array reader to the changed
-    effective array values of whole files (see ``effective_array_changes``).
-    Their findings are added in the same way, except group changes and
-    removals of dependencies (``EFFECTIVE_VIEW_SKIPPED_RULES``).
+    ``array_views`` optionally maps an array reader to what the full files show
+    it (see ``ArrayView``). The array findings of a view are added to those of
+    ``text``, never substituted for them: the array rules merge every
+    assignment they can see, so a wider view alone could hide what the plain
+    diff reports. Every other check reads ``text``. For a reader without a
+    widened diff, the findings of ``text`` read with arrays cut by the end of a
+    hunk (``collect_diff_arrays(partial=True)``) are added in the same way.
+    Of the effective values, group changes and removals of dependencies
+    (``EFFECTIVE_VIEW_SKIPPED_RULES``) are left out.
 
     The array rules run once per array reader and the findings are united: a
     PKGBUILD can open an array inside a string and so desynchronise any single
@@ -60,19 +55,19 @@ def analyze_source_diff(
     """
     findings: list[Finding] = find_added_metadata_files(text)
     array_findings: list[Finding] | None = None
-    wanted = {*array_readers(text), *(array_texts or {}), *(effective_arrays or {})}
+    views = array_views or {}
+    wanted = {*array_readers(text), *views}
     for reader in (reader for reader in ArrayReader if reader in wanted):
-        array_text = array_texts.get(reader) if array_texts else None
-        reader_findings = _array_findings(text, is_aur_package, reader, partial=array_text is None)
-        if array_text is not None:
+        view = views.get(reader, ArrayView())
+        reader_findings = _array_findings(text, is_aur_package, reader, partial=view.diff is None)
+        if view.diff is not None:
             reader_findings = merge_array_findings(
-                _array_findings(array_text, is_aur_package, reader), reader_findings
+                _array_findings(view.diff, is_aur_package, reader), reader_findings
             )
-        effective = effective_arrays.get(reader) if effective_arrays else None
-        if effective:
+        if view.effective:
             effective_findings = [
                 finding
-                for finding in _findings_for_arrays(effective, is_aur_package)
+                for finding in _findings_for_arrays(view.effective, is_aur_package)
                 if finding.rule_id not in EFFECTIVE_VIEW_SKIPPED_RULES
             ]
             reader_findings = merge_array_findings(reader_findings, effective_findings)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from itertools import accumulate
 
@@ -9,6 +9,7 @@ from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import (
     ArrayReader,
     ParsedArray,
+    array_readers,
     collect_arrays_from_text,
     is_pkgbuild,
     merge_array_assignments,
@@ -20,6 +21,34 @@ from aur_diff_sentinel.unified_diff import DiffFile, iter_diff_lines
 CONTEXT_LINES = 3
 # (tag, old index, new index, text without line ending) for one line of a diff.
 Entry = tuple[str, int | None, int | None, str]
+
+
+@dataclass(frozen=True)
+class ArrayView:
+    """What the full old and new files show one array reader beyond the plain diff.
+
+    ``diff`` holds the PKGBUILD changes with whole changed arrays in context (``array_context_diffs``), ``None``
+    if there is nothing to widen or a text is missing; ``effective`` the changed effective values of the arrays
+    (``effective_array_changes``).
+    """
+
+    diff: str | None = None
+    effective: tuple[DiffArrays, ...] = ()
+
+
+def array_views(
+    diff_text: str,
+    old_texts: Mapping[str, str],
+    new_texts: Mapping[str, str],
+) -> tuple[dict[ArrayReader, ArrayView], list[str]]:
+    """Return the view of each array reader the texts ask for, and the errors that make the analysis incomplete."""
+    readers = array_readers(*old_texts.values(), *new_texts.values())
+    diffs, errors = array_context_diffs(diff_text, old_texts, new_texts, readers)
+    views = {
+        reader: ArrayView(diffs.get(reader), effective_array_changes(diff_text, old_texts, new_texts, reader=reader))
+        for reader in readers
+    }
+    return views, errors
 
 
 def array_context_diffs(

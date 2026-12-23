@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import replace
 
+from aur_diff_sentinel.array_context_diff import ArrayView
 from aur_diff_sentinel.correlation import sequence_findings, with_composite_findings
 from aur_diff_sentinel.diff_analysis import analyze_source_diff
-from aur_diff_sentinel.models import Finding, Rule, SourceLine, dedupe_findings
+from aur_diff_sentinel.models import Finding, SourceLine, dedupe_findings
 from aur_diff_sentinel.pkgbuild_analysis import analyze_array_subscripts, analyze_pkgbuild_checksums
-from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
 from aur_diff_sentinel.rules import RULES
 from aur_diff_sentinel.shell_analysis import line_readings
@@ -24,27 +24,21 @@ from aur_diff_sentinel.unsupported_arrays import (
 )
 
 
-def scan_lines(
-    lines: Iterable[SourceLine],
-    rules: Sequence[Rule] = RULES,
-) -> list[Finding]:
+def scan_lines(lines: Iterable[SourceLine]) -> list[Finding]:
     materialized = list(lines)
     joined = _join_continuations(materialized)
-    findings = _scan_lines_once(joined, rules)
+    findings = _scan_lines_once(joined)
     if len(joined) != len(materialized):
         # Joining backslash continuations turns several physical lines into one
         # logical line, which anchored rules (``^`` or after a separator) can
         # miss when the command itself starts on a continuation line. Scan the
         # physical reading as well and union the two: an extra finding is
         # acceptable, a missing one is not. Exact duplicates are dropped below.
-        findings.extend(_scan_lines_once(materialized, rules))
+        findings.extend(_scan_lines_once(materialized))
     return dedupe_findings(findings)
 
 
-def _scan_lines_once(
-    lines: Iterable[SourceLine],
-    rules: Sequence[Rule],
-) -> list[Finding]:
+def _scan_lines_once(lines: Iterable[SourceLine]) -> list[Finding]:
     findings: list[Finding] = []
 
     for line in lines:
@@ -55,7 +49,7 @@ def _scan_lines_once(
             matcher_line = line if content == line.content else replace(line, content=content)
             code = strip_unquoted_comment(content)
             regex_line = matcher_line if code == content else replace(line, content=code)
-            for rule in rules:
+            for rule in RULES:
                 candidate = matcher_line if rule.matcher is not None else regex_line
                 if rule.matches(candidate):
                     findings.append(
@@ -129,22 +123,19 @@ def _strip_continuation(content: str) -> str:
 
 def scan_text(
     text: str,
-    rules: Sequence[Rule] = RULES,
     filename: str | None = None,
     *,
     scriptlet_files: Collection[str] | None = None,
-    include_contextual: bool | None = None,
 ) -> list[Finding]:
-    include_contextual = rules is RULES if include_contextual is None else include_contextual
     lines = source_lines_from_text(text, filename=filename, scriptlet_files=scriptlet_files)
-    findings = scan_lines(lines, rules=rules)
-    if include_contextual:
-        findings.extend(sequence_findings(lines))
-        findings.extend(analyze_pkgbuild_checksums(text, filename=filename))
-        findings.extend(analyze_array_subscripts(text, filename=filename))
-        findings.extend(unsupported_array_findings(text, filename=filename))
-        findings = with_composite_findings(findings, filenames=(filename,))
-    return _sort_findings(findings)
+    findings = [
+        *scan_lines(lines),
+        *sequence_findings(lines),
+        *analyze_pkgbuild_checksums(text, filename=filename),
+        *analyze_array_subscripts(text, filename=filename),
+        *unsupported_array_findings(text, filename=filename),
+    ]
+    return _sort_findings(with_composite_findings(findings, filenames=(filename,)))
 
 
 def _sort_findings(findings: list[Finding]) -> list[Finding]:
@@ -157,17 +148,14 @@ def _sort_findings(findings: list[Finding]) -> list[Finding]:
 
 def scan_diff_text(
     text: str,
-    rules: Sequence[Rule] = RULES,
     filename: str | None = None,
     *,
     scriptlet_files: Collection[str] | None = None,
     is_aur_package: Callable[[str], bool] | None = None,
-    include_contextual: bool | None = None,
     new_texts: Mapping[str, str] | None = None,
-    array_diff_texts: Mapping[ArrayReader, str] | None = None,
-    effective_arrays: Mapping[ArrayReader, Sequence[DiffArrays]] | None = None,
+    array_views: Mapping[ArrayReader, ArrayView] | None = None,
 ) -> list[Finding]:
-    include_contextual = rules is RULES if include_contextual is None else include_contextual
+    """Scan a unified diff. ``new_texts`` and ``array_views`` add what the full files show, as ``updates`` has them."""
     readings = [source_lines_from_diff(text, filename=filename, scriptlet_files=scriptlet_files)]
     if new_texts is not None:
         # The per-hunk tracker can miss a function header outside the diff window
@@ -180,22 +168,12 @@ def scan_diff_text(
         )
     line_findings: list[Finding] = []
     for lines in readings:
-        line_findings.extend(scan_lines(lines, rules=rules))
-        if include_contextual:
-            line_findings.extend(sequence_findings(lines))
+        line_findings.extend(scan_lines(lines))
+        line_findings.extend(sequence_findings(lines))
     findings = [
         *dedupe_findings(line_findings),
-        *analyze_source_diff(
-            text,
-            is_aur_package=is_aur_package,
-            array_texts=array_diff_texts,
-            effective_arrays=effective_arrays,
-        ),
+        *analyze_source_diff(text, is_aur_package=is_aur_package, array_views=array_views),
+        *unsupported_array_findings_in_diff(text, new_texts=new_texts),
     ]
-    if include_contextual:
-        findings.extend(unsupported_array_findings_in_diff(text, new_texts=new_texts))
-        findings = with_composite_findings(
-            findings,
-            filenames=(file.filename for file in iter_diff_files(text)),
-        )
-    return _sort_findings(findings)
+    filenames = (file.filename for file in iter_diff_files(text))
+    return _sort_findings(with_composite_findings(findings, filenames=filenames))
