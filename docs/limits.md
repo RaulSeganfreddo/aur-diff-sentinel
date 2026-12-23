@@ -173,3 +173,22 @@ analysis. Manual review is still required.
 - `updates` can miss AUR metadata changes when `pkgver` and `pkgrel` are unchanged.
 - Downloaded archives and upstream binaries are not inspected. A matching checksum
   does not establish that their contents are trustworthy.
+
+## The `investigate` command
+
+- It works on what `updates` cached last. It does not look for a newer version, and the diff starts
+  from the review baseline, which can differ from the installed version. Without a baseline, as with most
+  `-git` packages, there is no diff.
+- It stops, and sends nothing, when the analysis is incomplete or when the text to send is over 100,000
+  bytes. The text is never cut. A file that is not text and did not change is sent as a name only.
+- Control characters are sent as visible escapes, and package lines cannot pass for the text around
+  them, but a package can still try to mislead the model with what it says.
+- Before and after sending, it stops if Claude Code reports a tool, an MCP server, a hook, an API key in
+  place of its login, or a server other than Anthropic's. It relies on what Claude Code reports about
+  itself, and was checked with version 2.1.357. Settings imposed by a system administrator still apply.
+- In the comment, a space is added inside `![` and after the `<` of a tag, so that a Markdown viewer loads
+  no image or HTML that the package made the model write.
+- It ignores the API keys in the environment and runs Claude Code in an empty folder, without your
+  settings, plugins, hooks and `CLAUDE.md`. File mentions (`@/path`) in the package text are not expanded.
+- How long Anthropic keeps the text, and whether it is used for training, depends on your account:
+  see [Data usage](https://code.claude.com/docs/en/data-usage).

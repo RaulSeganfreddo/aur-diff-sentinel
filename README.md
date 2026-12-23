@@ -17,6 +17,8 @@ focus your manual review: new or changed source URLs, weakened checksums,
 dynamic execution, writes to the live system, and dependency changes.
 
 It reads metadata only. It never installs, builds, updates, or executes packages.
+Everything runs on your machine, except the optional `investigate` command, which
+sends one package's metadata to Anthropic after you confirm.
 
 This is a personal, local-first tool used from source. It requires Python 3.14+.
 
@@ -109,6 +111,33 @@ aur-diff-sentinel --diff --explain tests/samples/checksum-change.diff
 The sentinel only queries the helper for discovery and fetches AUR metadata.
 It never installs, builds, updates, or executes packages. Use `--helper paru`
 or `--helper yay` on `updates` and `baseline refresh` to select a helper explicitly.
+
+### Ask Claude about one update (optional)
+
+`investigate` asks Claude for a comment on one package that `updates` has already
+cached: what the change does, a legitimate and a harmful reading of it, what to
+check by hand, and what the text cannot show. It can connect lines that no single
+rule reports, so it also works on packages without findings.
+
+```bash
+aur-diff-sentinel investigate PACKAGE
+```
+
+It needs [Claude Code](https://code.claude.com/docs/en/overview), installed and
+logged in, and it uses your account and its usage limits. Before sending anything
+it shows the package, the files, the size, and the destination, and asks for
+confirmation. Without a terminal to ask on, the answer is no.
+
+- **What is sent to Anthropic:** the scanner report, the metadata diff, and the
+  package's text files. Claude Code adds your account email, the system version,
+  the shell, and the date.
+- **What Claude can do:** only write text. It gets no tools, so it cannot open
+  pages, files, or downloads. This is checked before the package text is sent.
+- **What the comment is worth:** it is advisory and not verified. It can be wrong,
+  incomplete, or misled by the package text, and it is never a safety verdict.
+
+The comment goes to stdout, so `> comment.md` saves it; the rest goes to stderr.
+No other command sends package text to an AI.
 
 ### Scan local files and diffs
 
@@ -262,7 +291,8 @@ cached reviewed metadata when no AUR updates remain pending.
 
 The cache lives at `$XDG_CACHE_HOME/aur-diff-sentinel`, falling back to
 `~/.cache/aur-diff-sentinel` when the variable is unset or empty. To use another
-location, pass `--cache-dir PATH` consistently on `updates` and baseline commands.
+location, pass `--cache-dir PATH` consistently on `updates`, `investigate` and
+baseline commands.
 It stores baseline snapshots and latest candidates, not a complete review history.
 
 For packages you have uninstalled, prune their sentinel cache entries:
@@ -279,7 +309,8 @@ sentinel cache for packages confirmed no longer installed, never system packages
 
 If fetching metadata fails for one package, the others can still be reviewed.
 Incomplete analysis returns `2` and blocks the affected refresh. External helper,
-`pacman`, and Git calls have a fixed 60-second timeout.
+`pacman`, and Git calls have a fixed 60-second timeout; `investigate` stops after
+5 minutes.
 
 Resolve the reported cause and rerun the command. Other eligible baselines may
 already have refreshed, so check status first. `--force` cannot bypass incomplete
@@ -305,6 +336,10 @@ left pending because its installed version does not match is not itself an error
 
 `baseline status` returns `0` for a generated report, including unknown or incomplete
 entries. Read the reported states; the exit code does not mean every baseline is current.
+
+`investigate` returns `0` when it shows a comment, when you answer no, and when
+there is no update to investigate, and `2` when it could not finish. It never
+returns `1`: the comment is not a finding.
 
 ## Compatibility for 1.x
 

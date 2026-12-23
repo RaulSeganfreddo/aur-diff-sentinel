@@ -32,6 +32,9 @@ No lint or type-check command is currently configured; do not invent one as a re
 - Normal scans must not install, build, update, or execute AUR packages.
 - Do not use live AUR helpers, `pacman`, or network fetches as routine verification unless the user explicitly requests a real-workflow test.
 - `updates` may query `paru` or `yay` and fetch AUR metadata, but must never update packages.
+- `investigate` is the only command that may send package text outside the machine: to Anthropic, through Claude Code, after an explicit yes on a terminal. It must run without tools, MCP servers, hooks, or API keys, send nothing when a check fails or the analysis is incomplete, never cut the text, never write the cache, and never return exit code 1.
+- An AI comment is advisory: never use it to change findings, severities, baselines, or exit codes.
+- Tests must never run the real `claude`; use a fake executable.
 - Keep cache paths configurable with `--cache-dir`.
 - `baseline refresh` may query `pacman -Q`; refresh only when reviewed metadata matches the installed version. Incomplete analysis must return exit code 2 and block refresh even with `--force`.
 - `baseline status` is read-only.
