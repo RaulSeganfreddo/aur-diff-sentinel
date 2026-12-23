@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from aur_diff_sentinel.command_analysis import (
     is_direct_exec_package_manager,
@@ -8,7 +9,8 @@ from aur_diff_sentinel.command_analysis import (
     uses_js_package_manager,
 )
 from aur_diff_sentinel.indirect_arrays import array_assigned_indirectly
-from aur_diff_sentinel.models import Rule, Severity, SourceLine
+from aur_diff_sentinel.models import Rule, SourceLine
+from aur_diff_sentinel.rule_catalog import CATALOG
 from aur_diff_sentinel.shell_analysis import (
     COMMAND_START,
     SHELL_INTERPRETERS,
@@ -346,110 +348,40 @@ def _array_assigned_indirectly(line: SourceLine) -> bool:
     return array_assigned_indirectly(line.content)
 
 
+def _rule(rule_id: str, matcher: Callable[[SourceLine], bool] | None = None, *, pattern: str | None = None) -> Rule:
+    """A rule of the catalog with what finds it in a line: a function or a case-insensitive regex."""
+    info = CATALOG[rule_id]
+    compiled = None if pattern is None else re.compile(pattern, re.IGNORECASE)
+    return Rule(rule_id, info.severity, compiled, info.message, info.hint, matcher)
+
+
+# Findings on one line are reported in this order.
 RULES: list[Rule] = [
-    Rule.contextual(
-        id="eval-used",
-        severity=Severity.HIGH,
-        matcher=_eval_used,
-        message="Use of eval detected",
-        hint="eval executes generated shell code and should be reviewed carefully.",
-    ),
-    Rule.contextual(
-        id="curl-pipe-shell",
-        severity=Severity.HIGH,
-        matcher=_curl_pipe_shell,
-        message="Remote download piped into a shell or interpreter",
-        hint="Executing downloaded content directly bypasses normal source review.",
-    ),
-    Rule.contextual(
-        id="setuid-permission",
-        severity=Severity.HIGH,
-        matcher=_setuid_permission,
-        message="Setuid or setgid permission detected",
-        hint="Setuid/setgid files may execute with elevated privileges.",
-    ),
-    Rule.regex(
-        id="privilege-command",
-        severity=Severity.HIGH,
+    _rule("eval-used", _eval_used),
+    _rule("curl-pipe-shell", _curl_pipe_shell),
+    _rule("setuid-permission", _setuid_permission),
+    _rule(
+        "privilege-command",
         pattern=COMMAND_START + r"(sudo|doas|su\s+-|systemctl\s+(enable|start)|useradd|groupadd|passwd|crontab)(\s|$)",
-        message="Command may modify users, services, or the live system",
-        hint="PKGBUILDs should normally stage files under $pkgdir, not modify the live system.",
     ),
-    Rule.regex(
-        id="install-script",
-        severity=Severity.MEDIUM,
+    _rule(
+        "install-script",
         pattern=r"^\s*install\s*=\s*['\"]?[^'\"\s#]+['\"]?",
-        message="Install script referenced",
-        hint="Install scripts can run during install, upgrade, and removal on the live system.",
     ),
-    Rule.contextual(
-        id="pacman-hook-exec",
-        severity=Severity.MEDIUM,
-        matcher=_pacman_hook_exec,
-        message="Pacman hook action detected",
-        hint="Pacman hooks can run automatically during package transactions.",
-    ),
-    Rule.regex(
-        id="shell-c",
-        severity=Severity.MEDIUM,
+    _rule("pacman-hook-exec", _pacman_hook_exec),
+    _rule(
+        "shell-c",
         pattern=COMMAND_START + r"((/usr/bin/|/bin/)?(ba)?sh)\s+-c(\s|$)",
-        message="Dynamic shell execution detected",
-        hint="sh -c and bash -c can hide complex generated command execution.",
     ),
-    Rule.contextual(
-        id="source-command",
-        severity=Severity.MEDIUM,
-        matcher=_source_command,
-        message="Shell source command detected",
-        hint="Sourcing a file executes it in the current shell context.",
-    ),
-    Rule.contextual(
-        id="decoded-pipe-shell",
-        severity=Severity.HIGH,
-        matcher=_decoded_pipe_shell,
-        message="Decoded content piped into a shell or interpreter",
-        hint="Decoding content and executing it through a shell can hide behavior from review.",
-    ),
-    Rule.regex(
-        id="inline-interpreter-command",
-        severity=Severity.MEDIUM,
+    _rule("source-command", _source_command),
+    _rule("decoded-pipe-shell", _decoded_pipe_shell),
+    _rule(
+        "inline-interpreter-command",
         pattern=r"(\bpython[0-9.]*\s+-c\b|\bperl\s+-e\b|\bawk\b.*\bsystem\s*\()",
-        message="Inline interpreter command detected",
-        hint="Inline interpreter commands can hide meaningful behavior in compact code.",
     ),
-    Rule.contextual(
-        id="scriptlet-package-manager",
-        severity=Severity.HIGH,
-        matcher=_scriptlet_package_manager,
-        message="Package manager command in install script or hook",
-        hint="Package-manager commands in install scripts or pacman hooks run on the live system and can execute downloaded code.",
-    ),
-    Rule.contextual(
-        id="direct-exec-package-manager",
-        severity=Severity.HIGH,
-        matcher=_direct_exec_package_manager,
-        message="Package manager command may download and execute code",
-        hint="Commands such as npx, bunx, and pnpm exec can fetch and execute code directly.",
-    ),
-    Rule.contextual(
-        id="network-in-build",
-        severity=Severity.HIGH,
-        matcher=_network_in_build,
-        message="Network activity inside build function",
-        hint="PKGBUILDs should normally declare downloaded inputs in source=().",
-    ),
-    Rule.contextual(
-        id="writes-outside-pkgdir",
-        severity=Severity.HIGH,
-        matcher=_writes_outside_pkgdir,
-        message="Command may write outside $pkgdir",
-        hint="Package files should normally be staged under $pkgdir.",
-    ),
-    Rule.contextual(
-        id="array-assigned-indirectly",
-        severity=Severity.MEDIUM,
-        matcher=_array_assigned_indirectly,
-        message="Array may be assigned or unset through a command the tool cannot follow",
-        hint="The sources, checksums or dependencies it may hold cannot be read statically and must be checked by hand.",
-    ),
+    _rule("scriptlet-package-manager", _scriptlet_package_manager),
+    _rule("direct-exec-package-manager", _direct_exec_package_manager),
+    _rule("network-in-build", _network_in_build),
+    _rule("writes-outside-pkgdir", _writes_outside_pkgdir),
+    _rule("array-assigned-indirectly", _array_assigned_indirectly),
 ]

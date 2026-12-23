@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import unittest
 
-from aur_diff_sentinel.explanations import EXPLANATIONS
 from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.provider import AurUpdate
 from aur_diff_sentinel.report import format_review_packet
+from aur_diff_sentinel.rule_catalog import CATALOG
 from aur_diff_sentinel.update_review import PackageReview, UpdateReviewResult
 
 
@@ -83,10 +83,10 @@ class ReviewPacketTests(unittest.TestCase):
         self.assertEqual(files_section.count("- z.install"), 1)
         self.assertLess(files_section.index("- PKGBUILD"), files_section.index("- z.install"))
         self.assertEqual(
-            risky_section.count(EXPLANATIONS["source-domain-changed"].inspect),
+            risky_section.count(CATALOG["source-domain-changed"].inspect),
             1,
         )
-        self.assertEqual(risky_section.count(EXPLANATIONS["install-script"].inspect), 1)
+        self.assertEqual(risky_section.count(CATALOG["install-script"].inspect), 1)
 
     def test_packet_escapes_markdown_and_isolates_untrusted_evidence(self) -> None:
         review = PackageReview(

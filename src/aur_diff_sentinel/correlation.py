@@ -10,7 +10,8 @@ from aur_diff_sentinel.command_analysis import (
     is_cd_to_temp_dir,
     is_js_package_manager_command,
 )
-from aur_diff_sentinel.models import Finding, Severity, SourceLine
+from aur_diff_sentinel.models import Finding, SourceLine
+from aur_diff_sentinel.rule_catalog import CATALOG
 from aur_diff_sentinel.shell_analysis import line_readings, shell_commands
 from aur_diff_sentinel.source_lines import is_full_line_comment
 
@@ -40,16 +41,11 @@ def sequence_findings(lines: list[SourceLine]) -> list[Finding]:
                     and working_directory_by_block.get(block_key) == "temporary"
                     and block_key not in seen_temp_package_install
                 ):
+                    rule_id = "temporary-directory-package-install"
+                    info = CATALOG[rule_id]
                     findings.append(
                         Finding.from_source(
-                            line,
-                            rule_id="temporary-directory-package-install",
-                            severity=Severity.HIGH,
-                            message="Package manager runs from a temporary directory",
-                            hint=(
-                                "Installing packages from /tmp or /var/tmp in an install script "
-                                "or pacman hook runs on the live system and needs review."
-                            ),
+                            line, rule_id=rule_id, severity=info.severity, message=info.message, hint=info.hint,
                         )
                     )
                     seen_temp_package_install.add(block_key)
@@ -125,21 +121,21 @@ def _add_suspicious_live_install_sequence(findings: list[Finding]) -> list[Findi
         for finding in findings
         if finding.rule_id in {"temporary-directory-package-install", "scriptlet-package-manager"}
     )
-    return [
-        *findings,
-        replace(
-            anchor,
-            rule_id="suspicious-live-install-sequence",
-            severity=Severity.HIGH,
-            message="Combined live-system package install sequence",
-            hint=(
-                "A new JavaScript tooling dependency, install script or hook, "
-                "temporary directory, and package-manager command appeared together."
-            ),
-            old_value=None,
-            new_value=None,
-        ),
-    ]
+    return [*findings, _composite("suspicious-live-install-sequence", anchor)]
+
+
+def _composite(rule_id: str, anchor: Finding) -> Finding:
+    """The finding of a combination, placed where ``anchor`` is."""
+    info = CATALOG[rule_id]
+    return replace(
+        anchor,
+        rule_id=rule_id,
+        severity=info.severity,
+        message=info.message,
+        hint=info.hint,
+        old_value=None,
+        new_value=None,
+    )
 
 
 DEPENDENCY_ADDED_IDS = frozenset({
@@ -183,21 +179,7 @@ def _add_dependency_risk_composite(findings: list[Finding]) -> list[Finding]:
         for finding in findings
         if finding.rule_id in DEPENDENCY_RISK_SIGNALS
     )
-    return [
-        *findings,
-        replace(
-            anchor,
-            rule_id="dependency-with-risk-signals",
-            severity=Severity.HIGH,
-            message="New dependency combined with high-risk signals",
-            hint=(
-                "New dependencies appeared together with other high-risk signals. "
-                "Combined review is strongly recommended."
-            ),
-            old_value=None,
-            new_value=None,
-        ),
-    ]
+    return [*findings, _composite("dependency-with-risk-signals", anchor)]
 
 
 def _sequence_block_key(line: SourceLine) -> tuple[str | None, str | None, str | None, int | None]:

@@ -4,7 +4,6 @@ import difflib
 import time
 import unittest
 
-from aur_diff_sentinel.explanations import EXPLANATIONS
 from aur_diff_sentinel.models import Severity
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.unsupported_arrays import find_unsupported_array_syntax, unsupported_array_findings_in_diff
@@ -203,9 +202,6 @@ class FormsTests(unittest.TestCase):
         }
 
         self.assertEqual(severities, {1: LOW, 2: MEDIUM})
-
-    def test_the_rule_has_an_explanation(self) -> None:
-        self.assertIn(RULE, EXPLANATIONS)
 
     def test_extents_hold_the_first_and_last_line_of_each_array(self) -> None:
         text = "source=(\n a\n)\ndepends=(b)\nsource+=(c)  # x\n  sha256sums=(\n"

@@ -3,7 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from aur_diff_sentinel.cache import has_unsafe_path_characters
-from aur_diff_sentinel.models import Finding, Severity
+from aur_diff_sentinel.models import Finding
+from aur_diff_sentinel.rule_catalog import rule_finding
 from aur_diff_sentinel.unified_diff import iter_diff_files, iter_diff_lines
 
 
@@ -12,28 +13,6 @@ SHELL_SHEBANGS = ("#!/bin/sh", "#!/usr/bin/sh", "#!/bin/bash", "#!/usr/bin/bash"
 ADDED_FILE_RULES = {
     ".install": "install-script-added",
     ".hook": "pacman-hook-added",
-}
-METADATA_FINDINGS = {
-    "install-script-added": (
-        Severity.MEDIUM,
-        "Install script file added",
-        "Install scripts can run on the live system during install, upgrade, or removal.",
-    ),
-    "pacman-hook-added": (
-        Severity.MEDIUM,
-        "Pacman hook file added",
-        "Pacman hooks can run automatically during package transactions.",
-    ),
-    "aur-metadata-executable-added": (
-        Severity.MEDIUM,
-        "Executable script file added",
-        "New executable scripts in AUR metadata should be reviewed before updating.",
-    ),
-    "aur-metadata-elf-added": (
-        Severity.HIGH,
-        "ELF file added directly to AUR metadata",
-        "Compiled binaries committed directly to AUR metadata should be reviewed carefully.",
-    ),
 }
 
 
@@ -112,15 +91,11 @@ def metadata_file_finding(
     *,
     line_content: str | None = None,
 ) -> Finding:
-    severity, message, hint = METADATA_FINDINGS[rule_id]
-    return Finding(
+    return rule_finding(
         rule_id,
-        severity,
-        message,
-        1,
-        line_content or filename,
-        hint,
-        filename,
+        line_number=1,
+        line_content=line_content or filename,
+        filename=filename,
         source_type="diff",
         target_line_number=1,
         change_type="added",

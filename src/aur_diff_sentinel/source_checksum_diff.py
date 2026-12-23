@@ -7,9 +7,8 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from urllib.parse import unquote
 from aur_diff_sentinel.correlation import review_units
-from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
-from aur_diff_sentinel.pkgbuild_analysis import checksum_skip_hint
+from aur_diff_sentinel.pkgbuild_analysis import vcs_skip_details
 from aur_diff_sentinel.pkgbuild_diff_parser import (
     DiffArrays,
     checksum_arrays_by_algorithm,
@@ -27,13 +26,13 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     is_checksum_name,
     is_pkgbuild,
     is_source_name,
-    is_vcs_in_every_reading,
     is_vcs_source,
     parse_url,
     source_readings,
     source_without_alias,
     srcinfo_key_value,
 )
+from aur_diff_sentinel.rule_catalog import diff_finding
 from aur_diff_sentinel.unified_diff import iter_diff_lines
 
 
@@ -147,17 +146,7 @@ def _compare_url_groups(
         for old_url, new_url in zip(old_urls[:paired_count], unmatched_new[:paired_count]):
             append_change_findings(findings, old_url, new_url)
         for new_url in unmatched_new[paired_count:]:
-            findings.append(
-                diff_finding(
-                    rule_id="source-url-added",
-                    severity=Severity.MEDIUM,
-                    message="Source URL added",
-                    hint="New source URLs should be reviewed before updating.",
-                    location=new_url,
-                    old_value=None,
-                    new_value=new_url.value,
-                )
-            )
+            findings.append(diff_finding("source-url-added", new_url, new_value=new_url.value))
 
     return findings
 
@@ -218,25 +207,19 @@ def _append_host_change_findings(
     if old_scheme == "https" and new_scheme in UNENCRYPTED_SOURCE_SCHEMES:
         findings.append(
             diff_finding(
-                rule_id="https-to-http-downgrade",
-                severity=Severity.HIGH,
-                message=f"Source URL changed from HTTPS to {new_scheme.upper()}",
-                hint="A transport security downgrade should be reviewed carefully.",
-                location=new_url,
+                "https-to-http-downgrade", new_url,
                 old_value=old_url.value,
                 new_value=new_url.value,
+                fields={"scheme": new_scheme.upper()},
             )
         )
     if old_host != new_host:
         findings.append(
             diff_finding(
-                rule_id="source-domain-changed",
-                severity=Severity.HIGH,
-                message=f"Source domain changed from {old_host} to {new_host}",
-                hint="A changed source host can indicate a meaningful upstream or supply-chain change.",
-                location=new_url,
+                "source-domain-changed", new_url,
                 old_value=old_url.value,
                 new_value=new_url.value,
+                fields={"old": old_host, "new": new_host},
             )
         )
         return
@@ -245,13 +228,10 @@ def _append_host_change_findings(
         host, old_owner, new_owner = owner_change
         findings.append(
             diff_finding(
-                rule_id="source-owner-changed",
-                severity=Severity.HIGH,
-                message=f"Source owner on {host} changed from {old_owner} to {new_owner}",
-                hint="Another account on the same forge can publish unrelated code and should be reviewed.",
-                location=new_url,
+                "source-owner-changed", new_url,
                 old_value=old_url.value,
                 new_value=new_url.value,
+                fields={"host": host, "old": old_owner, "new": new_owner},
             )
         )
 
@@ -328,13 +308,10 @@ def _unpinned_vcs_findings(removed: list[ArrayValue], added: list[ArrayValue]) -
         old_value, old_ref = old
         findings.append(
             diff_finding(
-                rule_id="vcs-ref-unpinned",
-                severity=Severity.MEDIUM,
-                message=f"VCS source ref changed from {old_ref} to {fragment or 'the default branch'}",
-                hint="A branch ref can change the fetched code without a PKGBUILD update and should be reviewed.",
-                location=value,
+                "vcs-ref-unpinned", value,
                 old_value=old_value.value,
                 new_value=value.value,
+                fields={"old": old_ref, "new": fragment or "the default branch"},
             )
         )
     return findings
@@ -370,25 +347,19 @@ def _append_url_change_findings(
     if old_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() == "http":
         findings.append(
             diff_finding(
-                rule_id="https-to-http-downgrade",
-                severity=Severity.HIGH,
-                message="Source URL changed from HTTPS to HTTP",
-                hint="A transport security downgrade should be reviewed carefully.",
-                location=new_url,
+                "https-to-http-downgrade", new_url,
                 old_value=old_url.value,
                 new_value=new_url.value,
+                fields={"scheme": "HTTP"},
             )
         )
     if old_domain and new_domain and old_domain != new_domain:
         findings.append(
             diff_finding(
-                rule_id="source-domain-changed",
-                severity=Severity.HIGH,
-                message=f"Source domain changed from {old_domain} to {new_domain}",
-                hint="A changed source host can indicate a meaningful upstream or supply-chain change.",
-                location=new_url,
+                "source-domain-changed", new_url,
                 old_value=old_url.value,
                 new_value=new_url.value,
+                fields={"old": old_domain, "new": new_domain},
             )
         )
 
@@ -594,17 +565,7 @@ def find_removed_checksum_arrays(arrays: DiffArrays) -> list[Finding]:
 
     for old_array in arrays.removed:
         if is_checksum_name(old_array.name) and arrays.suffix_key(old_array.suffix) not in new_checksums_by_suffix:
-            findings.append(
-                diff_finding(
-                    rule_id="checksum-array-removed",
-                    severity=Severity.HIGH,
-                    message="Checksum array was removed",
-                    hint="Removing checksums weakens source verification and should be reviewed.",
-                    location=old_array,
-                    old_value=old_array.name,
-                    new_value=None,
-                )
-            )
+            findings.append(diff_finding("checksum-array-removed", old_array, old_value=old_array.name))
 
     return findings
 
@@ -675,13 +636,10 @@ def _strongest_verifying(arrays: list[ParsedArray] | tuple[()]) -> ParsedArray |
 
 def _weakening_finding(old_array: ParsedArray, new_array: ParsedArray) -> Finding:
     return diff_finding(
-        rule_id="checksum-algorithm-weakened",
-        severity=Severity.HIGH,
-        message=f"Checksum algorithm changed from {old_array.name} to {new_array.name}",
-        hint="Changing to a weaker checksum algorithm reduces review confidence.",
-        location=new_array,
+        "checksum-algorithm-weakened", new_array,
         old_value=old_array.name,
         new_value=new_array.name,
+        fields={"old": old_array.name, "new": new_array.name},
     )
 
 
@@ -742,11 +700,7 @@ def _counts_differ(source_array: ParsedArray, checksum_array: ParsedArray) -> bo
 
 def _count_mismatch_finding(source_array: ParsedArray, checksum_array: ParsedArray) -> Finding:
     return diff_finding(
-        rule_id="checksum-count-mismatch",
-        severity=Severity.MEDIUM,
-        message="Source and checksum counts differ",
-        hint="Each source entry should normally have a matching checksum entry.",
-        location=checksum_array,
+        "checksum-count-mismatch", checksum_array,
         old_value=str(len(source_array.values)),
         new_value=str(len(checksum_array.values)),
     )
@@ -873,13 +827,9 @@ def _value_at(array: ParsedArray, index: int) -> str | None:
 
 
 def _skip_added_finding(new_value: ArrayValue, old_value: str | None, source: str | None) -> Finding:
-    severity = Severity.MEDIUM if is_vcs_in_every_reading(source) else Severity.HIGH
     return diff_finding(
-        rule_id="checksum-skip-added",
-        severity=severity,
-        message="Checksum SKIP added",
-        hint=checksum_skip_hint(severity, added=True),
-        location=new_value,
+        "checksum-skip-added", new_value,
         old_value=old_value,
         new_value=new_value.value,
+        **vcs_skip_details(source),
     )

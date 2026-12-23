@@ -4,10 +4,10 @@ import re
 import unicodedata
 from collections import Counter
 
-from aur_diff_sentinel.explanations import EXPLANATIONS, reason_phrase
 from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.pkgbuild_syntax import physical_lines
 from aur_diff_sentinel.provider import validate_package_name
+from aur_diff_sentinel.rule_catalog import CATALOG
 from aur_diff_sentinel.update_review import PackageReview, UpdateReviewResult
 
 
@@ -323,9 +323,9 @@ def _packet_checklist(findings: list[Finding]) -> list[str]:
         for finding in findings:
             if finding.severity != severity:
                 continue
-            explanation = EXPLANATIONS.get(finding.rule_id)
-            if explanation is not None and explanation.inspect not in checklist:
-                checklist.append(explanation.inspect)
+            info = CATALOG.get(finding.rule_id)
+            if info is not None and info.inspect not in checklist:
+                checklist.append(info.inspect)
     return checklist
 
 
@@ -426,7 +426,8 @@ def _reason_summary(findings: list[Finding]) -> str:
         for finding in findings:
             if finding.severity != severity:
                 continue
-            reason = reason_phrase(finding.rule_id, finding.message.lower())
+            info = CATALOG.get(finding.rule_id)
+            reason = finding.message.lower() if info is None else info.summary
             if reason not in reasons:
                 reasons.append(reason)
 
@@ -438,15 +439,15 @@ def _reason_summary(findings: list[Finding]) -> str:
 
 
 def _format_explanation(finding: Finding) -> str:
-    explanation = EXPLANATIONS.get(finding.rule_id)
-    if explanation is None:
+    info = CATALOG.get(finding.rule_id)
+    if info is None:
         return ""
     return "\n".join(
         [
             "",
-            f"  What:    {explanation.what}",
-            f"  Why:     {explanation.why}",
-            f"  Inspect: {explanation.inspect}",
+            f"  What:    {info.what}",
+            f"  Why:     {info.why}",
+            f"  Inspect: {info.inspect}",
         ]
     )
 

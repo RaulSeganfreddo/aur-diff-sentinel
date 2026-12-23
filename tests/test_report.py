@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import unittest
 
-from aur_diff_sentinel.explanations import EXPLANATIONS
 from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.provider import AurUpdate
 from aur_diff_sentinel.report import format_findings, format_update_review, terminal_safe
@@ -277,23 +276,6 @@ class ReportTests(unittest.TestCase):
                 if explanation_count:
                     self.assertIn("Why:", report)
                     self.assertIn("Inspect:", report)
-
-    def test_all_current_rule_ids_have_explanations(self) -> None:
-        current_rule_ids = """
-            eval-used curl-pipe-shell setuid-permission privilege-command install-script
-            pacman-hook-exec shell-c source-command decoded-pipe-shell inline-interpreter-command
-            scriptlet-package-manager direct-exec-package-manager network-in-build writes-outside-pkgdir
-            checksum-skip source-url-added https-to-http-downgrade source-domain-changed
-            checksum-array-removed checksum-algorithm-weakened checksum-count-mismatch checksum-skip-added
-            install-script-added pacman-hook-added aur-metadata-executable-added aur-metadata-elf-added
-            dependency-added javascript-tooling-dependency-added build-tool-dependency-added
-            aur-dependency-added dependency-moved dependency-removed temporary-directory-package-install
-            suspicious-live-install-sequence dependency-with-risk-signals vcs-ref-unpinned source-owner-changed
-            array-subscript-unresolved array-expansion-too-large array-assigned-indirectly array-syntax-unsupported
-        """.split()
-        for rule_id in current_rule_ids:
-            with self.subTest(rule_id=rule_id):
-                self.assertIn(rule_id, EXPLANATIONS, f"Missing explanation for {rule_id}")
 
 
 class TerminalSafeTests(unittest.TestCase):

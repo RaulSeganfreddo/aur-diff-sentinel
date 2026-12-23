@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from enum import StrEnum
 from re import Pattern
@@ -21,31 +20,6 @@ class Rule:
     message: str
     hint: str
     matcher: Callable[["SourceLine"], bool] | None = None
-
-    @classmethod
-    def regex(
-        cls,
-        *,
-        id: str,
-        severity: Severity,
-        pattern: str,
-        message: str,
-        hint: str,
-        flags: int = re.IGNORECASE,
-    ) -> "Rule":
-        return cls(id, severity, re.compile(pattern, flags), message, hint)
-
-    @classmethod
-    def contextual(
-        cls,
-        *,
-        id: str,
-        severity: Severity,
-        matcher: Callable[["SourceLine"], bool],
-        message: str,
-        hint: str,
-    ) -> "Rule":
-        return cls(id, severity, None, message, hint, matcher)
 
     def matches(self, line: "SourceLine") -> bool:
         if self.matcher is not None:

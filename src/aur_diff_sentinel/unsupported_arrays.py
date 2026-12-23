@@ -15,14 +15,12 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     is_source_name,
     physical_lines,
 )
+from aur_diff_sentinel.rule_catalog import rule_finding
 from aur_diff_sentinel.unified_diff import DiffLine, iter_diff_lines
 
 RULE_ID = "array-syntax-unsupported"
-MESSAGE = "Array uses syntax the tool does not interpret"
-_HINT_TAIL = (
-    " Work out by hand what Bash assigns to the array and check every source, checksum and dependency it holds."
-)
-HINTS = {
+# Why each form is reported: the start of the hint.
+_REASONS = {
     "brace": "A word of the array holds a brace expansion, which Bash turns into several entries.",
     "ansi": "A word of the array holds $'...' or $\"...\", which Bash decodes before it reads the entry.",
     "spelled": "The array name is written with quotes or backslashes (s'ource'=), which Bash reads as the plain name.",
@@ -437,15 +435,14 @@ class _OpenArray:
 
 
 def _finding(use: UnsupportedUse, filename: str | None, content: str, **location: object) -> Finding:
-    return Finding(
-        rule_id=RULE_ID,
+    return rule_finding(
+        RULE_ID,
         severity=use.severity,
-        message=MESSAGE,
+        fields={"reason": _REASONS[use.form]},
         line_number=use.line_number,
         line_content=content,
-        hint=HINTS[use.form] + _HINT_TAIL,
         filename=filename,
-        **location,  # type: ignore[arg-type]
+        **location,
     )
 
 

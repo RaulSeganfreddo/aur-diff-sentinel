@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from typing import Any
 
-from aur_diff_sentinel.diff_findings import diff_finding
 from aur_diff_sentinel.models import Finding, Severity, merge_array_findings
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import (
@@ -17,27 +17,16 @@ from aur_diff_sentinel.pkgbuild_syntax import (
     merge_array_assignments,
     unresolved_subscript,
 )
+from aur_diff_sentinel.rule_catalog import CATALOG, diff_finding, rule_finding
 
-UNRESOLVED_SUBSCRIPT_MESSAGE = "Array subscript could not be read"
-UNRESOLVED_SUBSCRIPT_HINT = (
-    "Bash computes this subscript when the PKGBUILD runs, so the array was read in file order "
-    "and may not hold the values makepkg uses."
-)
-
-
-OVERSIZED_EXPANSION_MESSAGE = "Array brace expansion is too large to read in full"
-OVERSIZED_EXPANSION_HINT = (
-    "Bash expands this word into more entries than are read here, so the array was read with the word "
-    "as written (or a numeric sequence as its first and last value); review the array manually."
-)
 SPENT_EXPANSION_HINT = (
     "The brace expansions of this file together exceed what is read here, so this word and the others "
     "counted in the message were read as written; review the arrays manually."
 )
 
 
-def _spent_expansions(arrays: Iterable[ParsedArray]) -> tuple[ArrayValue, str, str] | None:
-    """Return the first word read literally because the budget of the whole text was spent, with its message and hint.
+def _spent_expansions(arrays: Iterable[ParsedArray]) -> tuple[ArrayValue, dict[str, str]] | None:
+    """Return the first word read literally because the budget of the whole text was spent, with its texts.
 
     These words are reported once for all together: a file made of them would otherwise bury the report.
     """
@@ -49,10 +38,16 @@ def _spent_expansions(arrays: Iterable[ParsedArray]) -> tuple[ArrayValue, str, s
             count += array.spent_words
     if first is None:
         return None
-    message = OVERSIZED_EXPANSION_MESSAGE
+    message = CATALOG["array-expansion-too-large"].message
     if count > 1:
         message += f"; {count - 1} more {'word' if count == 2 else 'words'} in this file were also read as written"
-    return first, message, SPENT_EXPANSION_HINT
+    return first, {"message": message, "hint": SPENT_EXPANSION_HINT}
+
+
+def _file_finding(rule_id: str, value: ArrayValue, filename: str | None, **details: Any) -> Finding:
+    return rule_finding(
+        rule_id, line_number=value.line_number, line_content=value.line_content, filename=filename, **details,
+    )
 
 
 def analyze_array_subscripts(text: str, *, filename: str | None = None) -> list[Finding]:
@@ -74,42 +69,12 @@ def analyze_array_subscripts(text: str, *, filename: str | None = None) -> list[
         for array in arrays:
             element = unresolved_subscript(array)
             if element is not None:
-                reader_findings.append(
-                    Finding(
-                        rule_id="array-subscript-unresolved",
-                        severity=Severity.MEDIUM,
-                        message=UNRESOLVED_SUBSCRIPT_MESSAGE,
-                        line_number=element.value.line_number,
-                        line_content=element.value.line_content,
-                        hint=UNRESOLVED_SUBSCRIPT_HINT,
-                        filename=filename,
-                    )
-                )
+                reader_findings.append(_file_finding("array-subscript-unresolved", element.value, filename))
             if array.oversized is not None:
-                reader_findings.append(
-                    Finding(
-                        rule_id="array-expansion-too-large",
-                        severity=Severity.MEDIUM,
-                        message=OVERSIZED_EXPANSION_MESSAGE,
-                        line_number=array.oversized.line_number,
-                        line_content=array.oversized.line_content,
-                        hint=OVERSIZED_EXPANSION_HINT,
-                        filename=filename,
-                    )
-                )
+                reader_findings.append(_file_finding("array-expansion-too-large", array.oversized, filename))
         if (spent := _spent_expansions(arrays)) is not None:
-            first, message, hint = spent
-            reader_findings.append(
-                Finding(
-                    rule_id="array-expansion-too-large",
-                    severity=Severity.MEDIUM,
-                    message=message,
-                    line_number=first.line_number,
-                    line_content=first.line_content,
-                    hint=hint,
-                    filename=filename,
-                )
-            )
+            first, texts = spent
+            reader_findings.append(_file_finding("array-expansion-too-large", first, filename, **texts))
         # The Bash reading's findings are kept as they are, order included.
         findings = reader_findings if findings is None else merge_array_findings(findings, reader_findings)
     return findings or []
@@ -121,17 +86,7 @@ def find_unresolved_subscripts(arrays: DiffArrays) -> list[Finding]:
     for array in arrays.added:
         element = unresolved_subscript(array)
         if element is not None:
-            findings.append(
-                diff_finding(
-                    rule_id="array-subscript-unresolved",
-                    severity=Severity.MEDIUM,
-                    message=UNRESOLVED_SUBSCRIPT_MESSAGE,
-                    hint=UNRESOLVED_SUBSCRIPT_HINT,
-                    location=element.value,
-                    old_value=None,
-                    new_value=element.value.value,
-                )
-            )
+            findings.append(diff_finding("array-subscript-unresolved", element.value, new_value=element.value.value))
     return findings
 
 
@@ -148,31 +103,13 @@ def find_oversized_expansions(arrays: DiffArrays) -> list[Finding]:
         changed = {id(array) for array in arrays.added}
         reported.extend(array for array in arrays.new_state if id(array) not in changed)
     findings = [
-        diff_finding(
-            rule_id="array-expansion-too-large",
-            severity=Severity.MEDIUM,
-            message=OVERSIZED_EXPANSION_MESSAGE,
-            hint=OVERSIZED_EXPANSION_HINT,
-            location=array.oversized,
-            old_value=None,
-            new_value=array.oversized.value,
-        )
+        diff_finding("array-expansion-too-large", array.oversized, new_value=array.oversized.value)
         for array in reported
         if array.oversized is not None
     ]
     if (spent := _spent_expansions(reported)) is not None:
-        first, message, hint = spent
-        findings.append(
-            diff_finding(
-                rule_id="array-expansion-too-large",
-                severity=Severity.MEDIUM,
-                message=message,
-                hint=hint,
-                location=first,
-                old_value=None,
-                new_value=first.value,
-            )
-        )
+        first, texts = spent
+        findings.append(diff_finding("array-expansion-too-large", first, new_value=first.value, **texts))
     return findings
 
 
@@ -217,24 +154,15 @@ def _checksum_skips(
             source = None
             if source_array is not None and checksum.index < len(source_array.values):
                 source = source_array.values[checksum.index].value
-            severity = Severity.MEDIUM if is_vcs_in_every_reading(source) else Severity.HIGH
-            findings.append(
-                Finding(
-                    rule_id="checksum-skip",
-                    severity=severity,
-                    message="Checksum verification skipped",
-                    line_number=checksum.line_number,
-                    line_content=checksum.line_content,
-                    hint=checksum_skip_hint(severity),
-                    filename=filename,
-                )
-            )
+            findings.append(_file_finding("checksum-skip", checksum, filename, **vcs_skip_details(source)))
     return findings
 
 
-def checksum_skip_hint(severity: Severity, *, added: bool = False) -> str:
-    if severity == Severity.MEDIUM:
-        return "SKIP is common for VCS sources, but the source should still be reviewed."
-    if added:
-        return "A newly skipped checksum weakens source verification."
-    return "SKIP skips source verification and should be reviewed carefully."
+def vcs_skip_details(source: str | None) -> dict[str, Any]:
+    """What replaces the catalog's severity and hint when the skipped checksum is that of a VCS source."""
+    if not is_vcs_in_every_reading(source):
+        return {}
+    return {
+        "severity": Severity.MEDIUM,
+        "hint": "SKIP is common for VCS sources, but the source should still be reviewed.",
+    }
