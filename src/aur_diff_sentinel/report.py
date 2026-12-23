@@ -8,11 +8,12 @@ from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.pkgbuild_syntax import physical_lines
 from aur_diff_sentinel.provider import validate_package_name
 from aur_diff_sentinel.rule_catalog import CATALOG
-from aur_diff_sentinel.update_review import PackageReview, UpdateReviewResult
+from aur_diff_sentinel.update_review import NO_CACHED_BASELINE, PackageReview, UpdateReviewResult
 
 
 REASON_LIMIT = 3
 _MARKDOWN_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()<>#!|~])")
+_MARKDOWN_ACTIVE_RE = re.compile(r"!(?=\[)|<(?=[A-Za-z/!?])")
 _TERMINAL_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _TERMINAL_SAFE_KEEP = frozenset({"\n", "\t"})
 
@@ -168,6 +169,71 @@ def format_update_review(result: UpdateReviewResult, *, verbose: bool = False, e
 
     lines.append("No packages were updated.")
     return "\n".join(lines)
+
+
+def format_investigation_problems(review: PackageReview) -> str:
+    """Say why an incomplete analysis cannot be investigated."""
+    return "\n".join(
+        [
+            f"The analysis of {review.update.package} is incomplete:",
+            *(f"  warning: {_single_line(error)}" for error in review.analysis_errors),
+        ]
+    )
+
+
+def format_investigation_preview(
+    review: PackageReview, *, size: int, files: list[str], named_only: list[str], model: str
+) -> str:
+    """Describe what would be sent, and to whom, before the user is asked."""
+    counts = Counter(finding.severity for finding in review.findings)
+    lines = [
+        f"Package:  {_investigated_update(review)}",
+        "Findings: " + ", ".join(f"{severity.value} {counts[severity]}" for severity in Severity),
+    ]
+    lines.extend(f"Note:     {_single_line(note)}" for note in review.notes)
+    lines.append(f"To send:  {size} bytes: the scanner report, the diff if there is one, and these files")
+    lines.extend(f"  {name}" for name in files)
+    lines.extend(f"  {name} (not text: only its name)" for name in named_only)
+    lines.extend(
+        [
+            f"To:       Anthropic, through Claude Code and your account (model {model})",
+            "",
+            "Claude Code adds your account email, the system version, the shell and the date.",
+            "Claude gets no tools and cannot open pages, files or downloads.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_investigation_comment(review: PackageReview, *, text: str, model: str) -> str:
+    """Frame an AI answer so that it cannot be read as a verdict of this tool.
+
+    A space breaks images and HTML tags: package text could make the model write
+    one, and a Markdown viewer would load it from a remote server.
+    """
+    return "\n".join(
+        [
+            f"# AI comment on {_investigated_update(review)}",
+            "",
+            f"> Advisory and not verified. Written by {model} from the cached AUR metadata only.",
+            "> It can be wrong, incomplete, or misled by the text of the package.",
+            "",
+            _MARKDOWN_ACTIVE_RE.sub(r"\g<0> ", text),
+            "",
+            "---",
+            "",
+            "This comment is not a safety verdict. Manual review is still required.",
+            "No packages were updated.",
+        ]
+    )
+
+
+def _investigated_update(review: PackageReview) -> str:
+    update = review.update
+    new_version = _single_line(update.new_version)
+    if update.old_version == NO_CACHED_BASELINE:
+        return f"{update.package} {new_version} (no previous version to compare)"
+    return f"{update.package} {_single_line(update.old_version)} -> {new_version}"
 
 
 def format_review_packet(result: UpdateReviewResult) -> str:
