@@ -21,7 +21,7 @@ from aur_diff_sentinel.shell_analysis import (
     tokens_from_shell_segment,
     without_trailing_redirections,
 )
-from aur_diff_sentinel.shell_lexer import command_substitution_spans
+from aur_diff_sentinel.shell_lexer import command_substitution_spans, strip_unquoted_comment
 
 
 SCRIPTLET_CONTEXTS = {"scriptlet", "hook"}
@@ -50,6 +50,15 @@ SENSITIVE_HOME_TARGETS = (
 )
 SUBSTITUTION_EXECUTORS = SHELL_INTERPRETERS | {"eval", "source", "."}
 
+# ``eval`` where a command starts, also after ``command``, ``builtin`` and assignments. A simple
+# ``$(…)`` or string is read as part of the value: ``v=$(yq eval .a f)`` runs no ``eval``.
+EVAL_RE = re.compile(
+    COMMAND_START
+    + r"""(?:(?:command|builtin|\w+\+?=(?:\$\([^()]*\)|`[^`]*`|"[^"]*"|'[^']*'|[^\s;&|()`"'])*+)\s+)*+"""
+    + r"eval(\s|$)",
+    re.IGNORECASE,
+)
+
 HOOK_EXEC_RE = re.compile(r"^\s*Exec\s*=", re.IGNORECASE)
 
 REDIRECT_TO_SENSITIVE_PATH_RE = re.compile(
@@ -62,6 +71,22 @@ REDIRECT_TO_SENSITIVE_HOME_RE = re.compile(
     r"(?:[/'\"\s;&|)]|$)",
 )
 SYMBOLIC_CHMOD_CLAUSE_RE = re.compile(r"^[ugoa]*([+=-])([ugoxXrwst]+)$")
+
+
+def _eval_used(line: SourceLine) -> bool:
+    return "eval" in line.content.lower() and _runs_eval(line.content)
+
+
+def _runs_eval(content: str, depth: int = 0) -> bool:
+    content = strip_unquoted_comment(content)
+    if EVAL_RE.search(content):
+        return True
+    # Backquotes after a space are more often prose: "add `eval "$(x init)"` to ~/.bashrc".
+    return depth < 2 and any(
+        _runs_eval(inner, depth + 1)
+        for start, _end, inner in command_substitution_spans(content)
+        if content[start] != "`" or (start > 0 and not content[start - 1].isspace())
+    )
 
 
 def _network_in_build(line: SourceLine) -> bool:
@@ -322,10 +347,10 @@ def _array_assigned_indirectly(line: SourceLine) -> bool:
 
 
 RULES: list[Rule] = [
-    Rule.regex(
+    Rule.contextual(
         id="eval-used",
         severity=Severity.HIGH,
-        pattern=COMMAND_START + r"eval(\s|$)",
+        matcher=_eval_used,
         message="Use of eval detected",
         hint="eval executes generated shell code and should be reviewed carefully.",
     ),

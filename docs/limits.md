@@ -33,6 +33,13 @@ analysis. Manual review is still required.
   stands, so quoted prose such as `"(optional) then sudo …"` can be reported too. So can text
   that looks like a `case` label (`1) sudo …`): at the start of a line, after `;;` or `;&`, or after an
   `in` that starts the line or follows the word `case`.
+- `sudo` and the other privilege commands, and `sh -c`, are missed where they start a `$(…)` or
+  backquotes (`x=$(sudo id)`) and after an assignment or a command that runs another (`x=1 sudo id`,
+  `nohup sudo id`, `exec bash -c …`). `eval` is found at the start of a `$(…)` and after an assignment,
+  but can be missed when the assignment is to an array or its value holds nested parentheses, an escaped
+  character or a space in `${…}`; after `command -p` or `--`; more than two `$(…)` deep, in `$((…))`, in
+  backquotes that are nested or come after a space, and in a quoted `-c` payload. These rules do not
+  follow quotes, so `echo "x; eval y"` is reported.
 - A command name held in a variable (`c=curl; $c …`) is not resolved, and some rules miss one that is
   quoted or escaped (`"sudo" …`, `s\udo …`).
 - Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups, a one-line `if … fi` or

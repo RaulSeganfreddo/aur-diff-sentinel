@@ -8,10 +8,15 @@ from pathlib import Path
 from aur_diff_sentinel.cache import AurCache
 from aur_diff_sentinel.models import Severity
 from aur_diff_sentinel.provider import AurUpdate
-from aur_diff_sentinel.rules import REDIRECT_TO_SENSITIVE_HOME_RE, RULES, _command_writes_outside_pkgdir
+from aur_diff_sentinel.rules import (
+    EVAL_RE,
+    REDIRECT_TO_SENSITIVE_HOME_RE,
+    RULES,
+    _command_writes_outside_pkgdir,
+    _runs_eval,
+)
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.shell_analysis import (
-    COMMAND_START,
     _strip_command_prefix,
     command_prefix_length,
     pipeline_feeds,
@@ -358,7 +363,7 @@ POSITIVE_ROWS: list[tuple[str, str | None, set[str], set[str]]] = [
     (f'if true; then sudo bash -c "$(curl -s {URL})"; fi', "build", {"curl-pipe-shell"}, set()),
     # Already detected before this change: must stay detected.
     (f"true && curl -s {URL} | bash", "build", CURL_BASH, set()),
-    ('echo "x; eval y"', "build", {"eval-used"}, set()),  # known limit until the token rules (C4)
+    ('echo "x; eval y"', "build", {"eval-used"}, set()),  # known limit
 ]
 
 FALSE_POSITIVE_ROWS: list[tuple[str, str | None, set[str]]] = [
@@ -1048,6 +1053,31 @@ class NestedStringTests(unittest.TestCase):
                 self.assertEqual(without_nested_strings(content), content)
 
 
+class EvalTests(unittest.TestCase):
+    def test_eval_is_found_where_bash_runs_it(self) -> None:
+        for line in (
+            'x=$(eval "$p")', 'x="$(eval "$p")"', "x=`eval $p`", "x=$( eval $p | b)", "x=$(a; eval $p)", "a <(eval $p)",
+            'if [ -z "$(eval $p)" ]; then b; fi', "x=$(a $(eval $p))", 'x="$(a "$(eval $p)")"', "for i in $(eval echo $p); do b; done",
+            'x=1 eval "$p"', "x= eval $p", "x+=1 eval $p", "x=$(EVAL $p)", 'x="a b" y=\'c d\' eval "$p"', "x=$y eval $p", "x=$(a b) eval $p", "x=`a b` eval $p",
+            "command eval $p", "builtin eval $p", "a && x=1 command eval $p", "x=$(y=1 eval $p)", "(eval $p)", "x=$( (eval $p) )",
+        ):
+            with self.subTest(line=line):
+                self.assertIn("eval-used", rule_ids(_text(line, "build")))
+
+    def test_another_command_with_an_eval_word_is_silent(self) -> None:
+        for line in (
+            "pkgver=$(yq eval '.version' f.yaml)", 'pkgver="$(yq eval ".version" f.yaml)"', "v=`yq eval .a f`", "yq eval .a f",
+            "v=$(nix eval --raw .#v | head -1)", "A=1 B=$(yq eval .a f) make", "x=(a eval b)", "x=$(which eval)", "x=1 y eval a",
+            "v=${y:-$(yq eval .a f)}", "bash -c 'v=$(yq eval .a f)'", "command -v eval", "x=$((eval + 1))", "x=eval y",
+            "echo 'see $(eval x)'", "sed 's/`eval x`//' f", 'echo "add \\$(eval x) to ~/.bashrc"', "x=$(a) # $(eval b)", "a # ; eval b",
+            "x=$(a $(b $(eval $p)))",  # known limit: deeper than is followed
+            "Add `eval \"$(starship init bash)\"` to your ~/.bashrc", "// never call `eval` on user data", "x=$(evaluate a)",
+        ):
+            with self.subTest(line=line):
+                self.assertNotIn("eval-used", rule_ids(_text(line, "build")))
+        self.assertNotIn("eval-used", rule_ids("`eval x` at the start of a line"))
+
+
 class StripCommandPrefixTests(unittest.TestCase):
     def strip(self, text: str) -> list[str]:
         return _strip_command_prefix(tokens_from_shell_segment(text))
@@ -1491,7 +1521,6 @@ class CommandStartPerformanceTests(unittest.TestCase):
     BOUND_SECONDS = 3.0
 
     def test_whitespace_after_a_function_keyword_is_linear(self) -> None:
-        pattern = re.compile(COMMAND_START + r"eval(\s|$)", re.IGNORECASE)
         for line in (
             "function a" + " " * 100_000 + "x",
             "x;function a" + " " * 100_000 + "x",
@@ -1499,7 +1528,17 @@ class CommandStartPerformanceTests(unittest.TestCase):
         ):
             with self.subTest(prefix=line[:12]):
                 start = time.perf_counter()
-                pattern.search(line)
+                EVAL_RE.search(line)
+                self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
+
+    def test_eval_after_assignments_and_in_substitutions_is_linear(self) -> None:
+        for unit in (
+            "x=1 ", "command ", ";x=", ";x='", ';x="', ";x=`", ";x=$(", "x=$(a) ", "x=$(", "$(", "`", "x`eval.` ", '"$(', "$(x=", "x=' ;", '"; x=" ', "<(", "x=$",
+        ):
+            with self.subTest(unit=unit):
+                line = unit * (100_000 // len(unit))
+                start = time.perf_counter()
+                _runs_eval(line)
                 self.assertLess(time.perf_counter() - start, self.BOUND_SECONDS)
 
     def test_long_chains_of_control_words_are_linear(self) -> None:
