@@ -4,13 +4,13 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from aur_diff_sentinel.cache import AurCache
 from aur_diff_sentinel.models import Finding, Severity
 from aur_diff_sentinel.provider import AurUpdate
-from aur_diff_sentinel.scanner import scan_text
+from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 
 
 SAMPLES = Path(__file__).parent / "samples"
@@ -164,3 +164,48 @@ def diff_section(
             *body,
         ]
     )
+
+
+def lines(*values: str) -> str:
+    return "\n".join(values)
+
+
+def diff(
+    *body: str, filename: str = "PKGBUILD", hunk: str | None = None, new_file: bool = False
+) -> str:
+    if hunk is None:
+        old_count = sum(not line.startswith(("+", "\\")) for line in body)
+        new_count = sum(not line.startswith(("-", "\\")) for line in body)
+        old_start = 0 if old_count == 0 else 1
+        new_start = 0 if new_count == 0 else 1
+        hunk = f"@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+    return lines(
+        f"diff --git a/{filename} b/{filename}", "--- /dev/null" if new_file else f"--- a/{filename}",
+        f"+++ b/{filename}", hunk, *body,
+    )
+
+
+def findings_with(findings: Iterable[Finding], rule_id: str) -> list[Finding]:
+    return [finding for finding in findings if finding.rule_id == rule_id]
+
+
+class ScanTestCase(unittest.TestCase):
+    def assert_detected(
+        self, rule_id: str, text: str, *, filename: str | None = None, severity: Severity | None = None
+    ) -> Finding:
+        findings = scan_text(text, filename=filename)
+        finding = next(finding for finding in findings if finding.rule_id == rule_id)
+        if severity is not None:
+            self.assertEqual(finding.severity, severity)
+        return finding
+
+    def assert_diff_finding(
+        self, text: str, rule_id: str, *, severity: Severity | None = None,
+        is_aur_package: Callable[[str], bool | None] | None = None,
+    ) -> Finding:
+        findings = scan_diff_text(text, is_aur_package=is_aur_package)
+        matching = findings_with(findings, rule_id)
+        self.assertEqual(len(matching), 1)
+        if severity is not None:
+            self.assertEqual(matching[0].severity, severity)
+        return matching[0]

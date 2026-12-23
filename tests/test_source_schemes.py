@@ -7,8 +7,7 @@ from aur_diff_sentinel.models import Severity
 from aur_diff_sentinel.pkgbuild_syntax import alias_reading, parse_url
 from aur_diff_sentinel.source_checksum_diff import _template_segments
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
-
-from tests.test_srcinfo_sources import diff, findings_with
+from tests.helpers import diff, findings_with
 
 
 def source_change(old: str, new: str, *, filename: str = "PKGBUILD") -> str:
