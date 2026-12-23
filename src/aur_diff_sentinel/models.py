@@ -90,6 +90,7 @@ def dedupe_findings(findings: Iterable[Finding]) -> list[Finding]:
     """Keep one finding of each rule about the same values at the same place: the most severe, where the first was.
 
     The texts, the line as read and its context do not count: one line is read in more than one way.
+    Of two as severe, one that names the function is kept over one that does not.
     ``merge_array_findings`` is for the findings of two views, and keeps what a single view reports twice.
     """
     severities = list(Severity)  # most severe first
@@ -106,7 +107,10 @@ def dedupe_findings(findings: Iterable[Finding]) -> list[Finding]:
             finding.new_value,
         )
         first = kept.setdefault(key, finding)
-        if severities.index(finding.severity) < severities.index(first.severity):
+        if (severities.index(finding.severity), finding.function_name is None) < (
+            severities.index(first.severity),
+            first.function_name is None,
+        ):
             kept[key] = finding
     return list(kept.values())
 
