@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from aur_diff_sentinel.correlation import sequence_findings, with_composite_findings
 from aur_diff_sentinel.diff_analysis import analyze_source_diff
-from aur_diff_sentinel.models import Finding, Rule, SourceLine
+from aur_diff_sentinel.models import Finding, Rule, SourceLine, dedupe_findings
 from aur_diff_sentinel.pkgbuild_analysis import analyze_array_subscripts, analyze_pkgbuild_checksums
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ArrayReader
@@ -37,8 +37,8 @@ def scan_lines(
         # miss when the command itself starts on a continuation line. Scan the
         # physical reading as well and union the two: an extra finding is
         # acceptable, a missing one is not. Exact duplicates are dropped below.
-        findings = [*findings, *_scan_lines_once(materialized, rules)]
-    return _dedupe_findings(findings)
+        findings.extend(_scan_lines_once(materialized, rules))
+    return dedupe_findings(findings)
 
 
 def _scan_lines_once(
@@ -68,33 +68,7 @@ def _scan_lines_once(
                         )
                     )
 
-    return _dedupe_findings(findings)
-
-
-def _dedupe_findings(findings: list[Finding]) -> list[Finding]:
-    """Drop exact-duplicate findings, keeping the first occurrence.
-
-    ``scan_diff_text`` scans diff-added lines once under the per-hunk function
-    context and once under the full-file context (see
-    ``source_lines_from_diff``), so a context-independent rule (e.g.
-    ``curl-pipe-shell``) can otherwise match the same physical line twice.
-    """
-    seen: set[tuple[str, str | None, int, int | None, int | None, str | None]] = set()
-    deduped: list[Finding] = []
-    for finding in findings:
-        key = (
-            finding.rule_id,
-            finding.filename,
-            finding.line_number,
-            finding.diff_line_number,
-            finding.target_line_number,
-            finding.change_type,
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(finding)
-    return deduped
+    return findings
 
 
 def _join_continuations(lines: Iterable[SourceLine]) -> list[SourceLine]:
@@ -194,46 +168,30 @@ def scan_diff_text(
     effective_arrays: Mapping[ArrayReader, Sequence[DiffArrays]] | None = None,
 ) -> list[Finding]:
     include_contextual = rules is RULES if include_contextual is None else include_contextual
-    lines = source_lines_from_diff(text, filename=filename, scriptlet_files=scriptlet_files)
-    line_findings = scan_lines(lines, rules=rules)
-    if include_contextual:
-        line_findings.extend(sequence_findings(lines))
+    readings = [source_lines_from_diff(text, filename=filename, scriptlet_files=scriptlet_files)]
     if new_texts is not None:
         # The per-hunk tracker can miss a function header outside the diff window
         # while the full-file tracker can be confused by a stray brace, so scan
         # the added lines under both readings and union the findings: each
         # reading keeps its backslash continuations contiguous, and deduping on
         # rule/location prevents double reporting.
-        full_file_lines = source_lines_from_diff(
-            text, filename=filename, scriptlet_files=scriptlet_files, new_texts=new_texts
+        readings.append(
+            source_lines_from_diff(text, filename=filename, scriptlet_files=scriptlet_files, new_texts=new_texts)
         )
-        line_findings = _dedupe_findings(
-            [*line_findings, *scan_lines(full_file_lines, rules=rules)]
-        )
+    line_findings: list[Finding] = []
+    for lines in readings:
+        line_findings.extend(scan_lines(lines, rules=rules))
         if include_contextual:
-            line_findings = _dedupe_findings(
-                [*line_findings, *sequence_findings(full_file_lines)]
-            )
-    diff_findings = analyze_source_diff(
-        text,
-        is_aur_package=is_aur_package,
-        array_texts=array_diff_texts,
-        effective_arrays=effective_arrays,
-    )
-    contextual_skip_locations = {
-        (finding.filename, finding.line_number)
-        for finding in diff_findings
-        if finding.rule_id == "checksum-skip-added"
-    }
-    filtered_line_findings = [
-        finding
-        for finding in line_findings
-        if not (
-            finding.rule_id == "checksum-skip"
-            and (finding.filename, finding.line_number) in contextual_skip_locations
-        )
+            line_findings.extend(sequence_findings(lines))
+    findings = [
+        *dedupe_findings(line_findings),
+        *analyze_source_diff(
+            text,
+            is_aur_package=is_aur_package,
+            array_texts=array_diff_texts,
+            effective_arrays=effective_arrays,
+        ),
     ]
-    findings = [*filtered_line_findings, *diff_findings]
     if include_contextual:
         findings.extend(unsupported_array_findings_in_diff(text, new_texts=new_texts))
         findings = with_composite_findings(

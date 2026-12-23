@@ -20,7 +20,7 @@ from aur_diff_sentinel.cache import (
     rejected_metadata_paths,
 )
 from aur_diff_sentinel.metadata_diff import analyze_metadata_tree_changes
-from aur_diff_sentinel.models import Finding
+from aur_diff_sentinel.models import Finding, dedupe_findings
 from aur_diff_sentinel.pkgbuild_diff_parser import DiffArrays
 from aur_diff_sentinel.pkgbuild_syntax import ArrayReader, array_readers
 from aur_diff_sentinel.provider import AurUpdate, is_aur_package, installed_version
@@ -344,7 +344,7 @@ def _review_metadata_changes(
             effective_arrays=effective_arrays,
         )
     findings.extend(analyze_metadata_tree_changes(cache.baseline_dir(package), latest_dir))
-    return _dedupe_findings(findings), list(dict.fromkeys(errors))
+    return dedupe_findings(findings), list(dict.fromkeys(errors))
 
 
 def _new_texts_from_latest_dir(diff_text: str, latest_dir: Path) -> dict[str, str]:
@@ -463,7 +463,7 @@ def _scan_latest_metadata(latest_dir: Path) -> tuple[list[Finding], list[str]]:
         )
 
     findings.extend(analyze_metadata_tree_changes(latest_dir / ".aur-sentinel-empty-baseline", latest_dir))
-    return _dedupe_findings(findings), list(dict.fromkeys(errors))
+    return dedupe_findings(findings), list(dict.fromkeys(errors))
 
 
 def _display_path(relative: Path) -> str:
@@ -491,17 +491,3 @@ def _symlinked_paths(latest_dir: Path) -> list[Path]:
         for path in latest_dir.rglob("*")
         if path.is_symlink() and ".git" not in path.relative_to(latest_dir).parts
     )
-
-
-def _dedupe_findings(findings: list[Finding]) -> list[Finding]:
-    deduped: dict[tuple[str, str | None, int, str | None, str | None], Finding] = {}
-    for finding in findings:
-        key = (
-            finding.rule_id,
-            finding.filename,
-            finding.line_number,
-            finding.old_value,
-            finding.new_value,
-        )
-        deduped.setdefault(key, finding)
-    return list(deduped.values())

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from re import Pattern
@@ -83,6 +84,31 @@ class Finding:
             source.function_name,
             source.execution_context,
         )
+
+
+def dedupe_findings(findings: Iterable[Finding]) -> list[Finding]:
+    """Keep one finding of each rule about the same values at the same place: the most severe, where the first was.
+
+    The texts, the line as read and its context do not count: one line is read in more than one way.
+    ``merge_array_findings`` is for the findings of two views, and keeps what a single view reports twice.
+    """
+    severities = list(Severity)  # most severe first
+    kept: dict[tuple[object, ...], Finding] = {}
+    for finding in findings:
+        key = (
+            finding.rule_id,
+            finding.filename,
+            finding.line_number,
+            finding.diff_line_number,
+            finding.target_line_number,
+            finding.change_type,
+            finding.old_value,
+            finding.new_value,
+        )
+        first = kept.setdefault(key, finding)
+        if severities.index(finding.severity) < severities.index(first.severity):
+            kept[key] = finding
+    return list(kept.values())
 
 
 def merge_array_findings(preferred: list[Finding], other: list[Finding]) -> list[Finding]:
