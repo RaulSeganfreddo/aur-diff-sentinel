@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import NamedTuple
 
-from aur_diff_sentinel.shell_lexer import command_substitutions, shell_parts, strip_unquoted_comment
+from aur_diff_sentinel.shell_lexer import (
+    command_substitutions,
+    shell_parts,
+    strip_unquoted_comment,
+    without_nested_strings,
+)
 
 
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
@@ -86,12 +91,19 @@ def after_case_labels(content: str) -> str:
     return " ;".join(content[start:end] for start, end in pairwise([0, *sorted(ends), len(content)]))
 
 
-def line_readings(content: str) -> tuple[str, str, str]:
-    """Return ``content`` as written, with the missing ``;``, and with one after ``case`` labels too.
+def line_readings(content: str) -> tuple[str, ...]:
+    """Return the texts a line is read as: as written, then without the strings nested in others.
 
-    Neither ``;`` follows quotes, so each can stand in a wrong place and split a command.
-    The findings of the three readings add up: one more reading cannot hide a finding.
+    Each comes with the missing ``;`` written too, and with one after ``case`` labels. A ``;`` can
+    stand in a wrong place and split a command, since quotes are not followed for it. The
+    findings of all readings add up: one more reading cannot hide a finding.
     """
+    flattened = without_nested_strings(content)
+    readings = _with_separators(content)
+    return readings + (readings if flattened == content else _with_separators(flattened))
+
+
+def _with_separators(content: str) -> tuple[str, str, str]:
     completed = with_semicolons(content)
     return content, completed, after_case_labels(completed)
 

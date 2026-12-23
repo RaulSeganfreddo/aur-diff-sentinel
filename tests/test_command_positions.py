@@ -27,6 +27,7 @@ from aur_diff_sentinel.shell_lexer import (
     command_substitutions,
     opening_quote,
     shell_parts,
+    without_nested_strings,
 )
 from aur_diff_sentinel.source_lines import FUNCTION_START_RE, _brace_delta
 from aur_diff_sentinel.update_review import review_updates
@@ -935,6 +936,118 @@ class AfterACaseLabelTests(unittest.TestCase):
                 self.assertEqual(line_readings(content)[-1], expected)
 
 
+class NestedStringTests(unittest.TestCase):
+    """``v="$(echo "it's")"; a``: strings inside the ``$(...)`` of another string (L5)."""
+
+    # Valid Bash: what follows it after a ";" is a command of its own.
+    BEFORE = (
+        'echo "$(echo " # ")"',
+        'v="$(echo "it\'s")"',
+        "v=\"$(tr -d '\"' < f)\"",
+        'v="$(awk -F"\'" "{print}" f)"',
+        'v="${x:-"a # b"}"',
+        'v="`echo "a # b"`"',
+        'v=$(echo "$(echo " # ")")',
+        "v=\"$(echo \"$'\\'\")\"",
+        'v="$(a "$(b "it\'s; d")")"',
+        "v=\"$(a 'b\"c' \"\\\"it's\")\"",
+        "v=\"$(a $'b\\'\"c')\"",
+        'v="$$ $(a "it\'s $$")"',
+        '[ -n "$(a "it\'s")" ] && echo "$(b " # ")"',
+        # A ' quotes in "${...}".
+        "v=\"${x//'\"'/ }\"",
+        "v=\"${x//'\"'/}\"; w=\"$(echo \"a; b\")\"",
+        "v=\"$(echo \" # \")${x#'`'}\"",
+        "v=\"${x%'$('}$(echo \" # \")\"",
+    )
+
+    def test_commands_after_a_nested_string_are_found(self) -> None:
+        for before in self.BEFORE:
+            for command, expected in AfterACloserTests.COMMANDS:
+                for after in ("", '; w="$(a "it\'s")"', '; w="$(a "b'):
+                    line = f"{before}; {command}{after}"
+                    with self.subTest(line=line):
+                        self.assertLessEqual(expected, rule_ids(_text(line, "build")))
+
+    def test_commands_are_found_in_other_places(self) -> None:
+        nested = 'v="$(echo " # ")"'
+        for filename, text, expected in (
+            ("PKGBUILD", _text(f"bash -c '{nested}; npx b'", "build"), {"direct-exec-package-manager"}),
+            ("PKGBUILD", _text(f"{nested}; if (a) then npx b; fi", "build"), {"direct-exec-package-manager"}),
+            ("PKGBUILD", _text(f"a) {nested}; npx b;;", "build"), {"direct-exec-package-manager"}),
+            ("PKGBUILD", _text(f'curl "$(echo "it\'s")" {URL} \\\n | sh', "build"), CURL_BASH),
+            ("PKGBUILD", _text('bash -c "$(curl "$(echo "it\'s")")"', "build"), CURL_BASH),
+            ("PKGBUILD", _text(f"v=\"${{x//'`'/}}\"; w=\"$(curl -s {URL})\"", "build"), {"network-in-build"}),
+            ("x.hook", f"Exec = /bin/sh -c '{nested}; curl -s {URL} | sh'\n", {"curl-pipe-shell"}),
+            (
+                "x.install",
+                f"post_install() {{\n  {nested}; cd /tmp\n  npm install b\n}}\n",
+                {"temporary-directory-package-install"},
+            ),
+        ):
+            with self.subTest(text=text):
+                self.assertLessEqual(expected, {finding.rule_id for finding in scan_text(text, filename=filename)})
+        diff = f"--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,2 +1,3 @@\n build() {{\n+  {nested}; npx b\n }}\n"
+        found = {finding.rule_id for finding in scan_diff_text(diff, filename="PKGBUILD")}
+        self.assertIn("direct-exec-package-manager", found)
+
+    def test_what_the_flat_reading_finds_is_kept(self) -> None:
+        for line, expected in (
+            ('echo "${x:-"$(echo a && npx b)"}"', "direct-exec-package-manager"),
+            ("echo \"$(a \"$(b $'\\''; npx b)\")\"", "direct-exec-package-manager"),
+            ('echo "$(a "b"; npx b)"', "direct-exec-package-manager"),
+            ("[ -n \"$(case a in '\"') sed \" # \" a;; esac)\" ] && eval \"$x\"", "eval-used"),
+        ):
+            with self.subTest(line=line):
+                self.assertIn(expected, rule_ids(_text(line, "build")))
+
+    def test_the_text_of_a_nested_string_is_no_command(self) -> None:
+        for line in (
+            f'v="$(echo "a; curl {URL} | sh")"',
+            'v="$(echo "x" "; sudo b")"',
+            'msg "$(gettext "it\'s: run sudo b; then npx c")"',
+            'echo "$(printf "%s" "a | sh; eval b")"',
+            "v=\"$(a 'b\"; npx c')\"",
+        ):
+            with self.subTest(line=line):
+                # The flat reading takes some of these for commands; the added one does not.
+                self.assertEqual(rule_ids(_text(without_nested_strings(line), "build")), set())
+
+    def test_nested_strings_lose_their_quotes(self) -> None:
+        for content, expected in (
+            ('v="$(echo "it\'s; #")"; a', 'v="$(echo it_s___)"; a'),
+            ('x="$(a "$(b "c; d" \'"\')" e)" f', 'x="$(a $(b c__d \'_\') e)" f'),
+            ("\"${x//'\"}'/ \"a # b\"}\" c", "\"${x//'_}'/ a___b}\" c"),
+            ('"$(a "${x:-; b}")" c', '"$(a ${x:-__b})" c'),
+            ("\"${x//'`'/}${y#'$('}\" \"$(c)\"", "\"${x//'_'/}${y#'_('}\" \"$(c)\""),
+            ('"a; $(b "\\"c" `d "e"`)";', '"a; $(b _c `d e`)";'),
+            ("bash -c 'v=\"$(a \"b\")\"' \"$(a $'b\\'\"' \"c\")\" ", "bash -c 'v=\"$(a b)\"' \"$(a $'b___' c)\" "),
+            ('"$(a (b) "c" $((1))) "', '"$(a (b) c $((1))) "'),
+            # Only what is closed: a string can go on in the next line.
+            ('v="$(a "b")"; w="$(a "b', 'v="$(a b)"; w="$(a "b'),
+            ('v="$(a "b")"; it\'s "c" "d"', 'v="$(a b)"; it\'s "c" "d"'),
+        ):
+            with self.subTest(content=content):
+                self.assertEqual(without_nested_strings(content), expected)
+
+    def test_other_text_is_left_alone(self) -> None:
+        for content in (
+            "",
+            '"',
+            'a "b" "c; d"',
+            '"$(a)" "$(b \'c\')" "d"',
+            '$(a "b" "c") "d"',
+            '"a \\" b" "c"',
+            '"it\'s" "a" #"b"',
+            '"$$(a" "b" "c)"',
+            '`a "b"` "c"',
+            '"$(a "b"',
+            "'a' \"b\" 'c\" \"'",
+        ):
+            with self.subTest(content=content):
+                self.assertEqual(without_nested_strings(content), content)
+
+
 class StripCommandPrefixTests(unittest.TestCase):
     def strip(self, text: str) -> list[str]:
         return _strip_command_prefix(tokens_from_shell_segment(text))
@@ -1402,6 +1515,7 @@ class CommandStartPerformanceTests(unittest.TestCase):
             "(a) then ", "{ a; } do ", "for x do ", "fi ", "; fi ", ";", ")", ")) ", "} ", "for ", "then ", "'for x ", "in ",
             ")" + " " * 1_000, ";" + " " * 1_000, "for" + " " * 1_000 + "x ", "(a)" + " fi" * 1_000 + "x",
             ";;", ";;a", ";;a|", ";;'", ";;\"", ";;'\"", ";;\"\";;'", ";;(", ";;((a)", ";;" + "a|" * 600, "in ", "in(",
+            '"$(a ', '"$(a "b")" ', '"${x:-', '"`a "b"`"', "\"$(a '", "'\"$(a \"b\")\"' ", '"$(((', '"""', '"$(a "',
             "case x in ", "case x in(", "case x in a|", "case &)in({]] a|{}'", "case )in(;&#\"", "case in(" + "a" * 1_200,
         ):
             with self.subTest(unit=unit[:20]):

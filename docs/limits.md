@@ -21,10 +21,13 @@ analysis. Manual review is still required.
   `"$(case …)"` it is missed, and so can be one that itself holds text that looks like a label
   (`x) curl $(case … esac) URL | sh`). `source` and `.` are looked for only at the start of a line.
   A `}` that is only an argument (`echo }`) is read as the end of the function, so the rules that
-  need to know the function miss what follows. A string that holds a `$(…)` with strings of its own
-  (`"$(echo " # ")"`) can be misread when these hold a quote, a `#` or a `;`.
-  An `&` inside `$[…]` or a `[…]` pattern is read as the end of the command, and a `$(`, `${` or `"` left
-  open between backquotes hides the rest of the line. Lines of a here-document or of a string that spans
+  need to know the function miss what follows; so is one in a string inside the `$(…)` or `${…}` of another
+  string (`"$(echo " } ")"`), and a `#` there can hide the `\` that continues the line. What follows
+  `"$(case … esac)"` can be missed when strings inside it hold a quote, a `#` or a `;`; so can what follows
+  such a string in a `-c` payload that is in double quotes or in pieces (`'… it'\''s …'`).
+  An `&` inside `$[…]` or a `[…]` pattern is read as the end of the command, a ` #` in an unquoted `${…}`
+  (`${x# #}`) as a comment, and a `$(`, `${`, `'` or `"` left open between backquotes can hide the rest of
+  the line. Lines of a here-document or of a string that spans
   several lines are read as commands, so prose with `;` or `&` before a command name can be reported.
   Where Bash needs no `;` (`if (a) then b; fi`) the line is also read with one written there, wherever it
   stands, so quoted prose such as `"(optional) then sudo …"` can be reported too. So can text

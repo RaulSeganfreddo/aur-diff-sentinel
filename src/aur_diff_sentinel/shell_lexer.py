@@ -316,6 +316,61 @@ def nested_end(content: str, start: int) -> int | None:
     return None
 
 
+def without_nested_strings(content: str) -> str:
+    """Return ``content`` with no string inside another: ``"$(a "it's; b")"`` becomes ``"$(a it_s__b)"``.
+
+    A reader that follows quotes flat takes the second ``"`` for the end of the first, and can then
+    take what follows the outer string for text. The nesting is read as in :func:`nested_end`, but a
+    ``'`` quotes in every ``${...}``, as in Bash outside its POSIX mode (``"${x//'"'/}"``). The
+    nested strings lose their quotes and the characters that split, quote or comment; the
+    commands in and around them stay. A string that is not closed is left as it is.
+    """
+    if content.count('"') < 3:
+        return content
+    kept: list[str] = []
+    closers: list[str] = []
+    strings = 0  # how many double quotes are open
+    resume = (0, 0)  # the end of the last text outside strings, in ``kept`` and in ``content``
+    index = 0
+    while index < len(content):
+        written = char = content[index]
+        pair = content[index : index + 2]
+        nested_text = strings > 1 and (closers[-1] == '"' or closers[-2:] == ['"', "}"])
+        if char == "\\" or pair == "$$":
+            written = "_" if nested_text else pair
+            index += 1
+        elif [char] == closers[-1:]:
+            closers.pop()
+            if char == '"':
+                strings -= 1
+                written = "" if strings else char
+        elif char == '"':
+            closers.append(char)
+            strings += 1
+            written = "" if strings > 1 else char
+        elif char == "`" or (char == "(" and closers[-1:] == [")"]):
+            closers.append(")" if char == "(" else char)
+        elif pair in {"$(", "${"}:
+            closers.append(")" if pair == "$(" else "}")
+            written = pair
+            index += 1
+        elif char == "'" and closers[-1:] != ['"']:
+            end = _single_quote_end(content, index)
+            if end is None:
+                break
+            quoted = content[index + 1 : end]
+            # Outside a string, it can be a ``-c`` payload with strings of its own.
+            written = f"'{re.sub(r"[\\'\"`$]", "_", quoted) if strings else without_nested_strings(quoted)}'"
+            index = end
+        elif nested_text and (char.isspace() or char in ";&|<>(){}#'"):
+            written = "_"
+        kept.append(written)
+        index += 1
+        if not strings:
+            resume = (len(kept), index)
+    return "".join(kept[: resume[0]]) + content[resume[1] :]
+
+
 def _single_quote_end(content: str, start: int) -> int | None:
     """Return the index of the ``'`` that closes the ``'...'`` or ``$'...'`` whose quote is at ``start``."""
     if opening_quote(content, start) == "'":
