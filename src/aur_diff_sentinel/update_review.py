@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import filecmp
 import functools
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -25,6 +26,8 @@ from aur_diff_sentinel.provider import AurUpdate, is_aur_package, installed_vers
 from aur_diff_sentinel.scanner import scan_diff_text, scan_text
 from aur_diff_sentinel.unified_diff import iter_diff_files
 
+
+NO_CACHED_BASELINE = "none"
 
 InstalledVersionGetter = Callable[[str], str | None]
 AurPackageChecker = Callable[[str], bool]
@@ -69,6 +72,63 @@ class UpdateReviewResult:
         return any(review.analysis_errors for review in self.reviews)
 
 
+@dataclass(frozen=True)
+class CachedReview:
+    """One package analyzed again from the cache; ``diff_text`` is None without a baseline."""
+
+    review: PackageReview
+    latest_dir: Path
+    diff_text: str | None = None
+    same_as_baseline: bool = False
+
+
+def review_cached_package(
+    package: str,
+    cache: AurCache,
+    *,
+    aur_package_checker: AurPackageChecker = is_aur_package,
+) -> CachedReview:
+    """Analyze again a package cached by ``updates``, without fetching or writing anything."""
+    latest_dir = cache.latest_dir(package)
+    if not latest_dir.is_dir():
+        raise RuntimeError(
+            f"no cached metadata for {package}; "
+            "run `aur-diff-sentinel updates` first, while its update is pending"
+        )
+    has_baseline = cache.has_baseline(package)
+    old_version = cache.baseline_version(package) if has_baseline else NO_CACHED_BASELINE
+    new_version = cache.latest_version(package)
+    review = PackageReview(AurUpdate(package, old_version or "unknown", new_version or "unknown"))
+    if old_version is None:
+        review.analysis_errors.append("cached baseline version could not be determined")
+    if new_version is None:
+        review.analysis_errors.append("cached candidate version could not be determined")
+    if review.analysis_errors:
+        return CachedReview(review, latest_dir)
+
+    if not has_baseline:
+        review.notes.append(
+            "No review baseline is cached: current AUR metadata was scanned, without an update diff."
+        )
+        review.findings, review.analysis_errors = _scan_latest_metadata(latest_dir)
+        return CachedReview(review, latest_dir)
+    review.findings, review.analysis_errors, diff_text = _review_metadata_changes(
+        cache, package, latest_dir, functools.lru_cache(maxsize=None)(aur_package_checker)
+    )
+    same_as_baseline = _same_metadata(cache.baseline_dir(package), latest_dir)
+    return CachedReview(review, latest_dir, diff_text, same_as_baseline)
+
+
+def _same_metadata(old_dir: Path, new_dir: Path) -> bool:
+    """Compare names and bytes: an added empty file, for example, leaves no trace in a text diff."""
+    names, new_names = (
+        {path.relative_to(root) for path in metadata_file_paths(root)} for root in (old_dir, new_dir)
+    )
+    return names == new_names and all(
+        filecmp.cmp(old_dir / name, new_dir / name, shallow=False) for name in names
+    )
+
+
 def review_updates(
     updates: list[AurUpdate],
     cache: AurCache,
@@ -111,7 +171,7 @@ def review_updates(
                     "Current AUR metadata was scanned, but no update diff was reviewed."
                 )
         if baseline_available:
-            review.findings, review.analysis_errors = _review_metadata_changes(
+            review.findings, review.analysis_errors, _ = _review_metadata_changes(
                 cache, update.package, latest_dir, aur_package_checker
             )
         else:
@@ -279,7 +339,7 @@ def _refresh_candidate(
         return review
 
     if has_baseline:
-        review.findings, review.analysis_errors = _review_metadata_changes(
+        review.findings, review.analysis_errors, _ = _review_metadata_changes(
             cache, update.package, candidate.latest_dir, aur_package_checker
         )
     else:
@@ -311,7 +371,7 @@ def _review_metadata_changes(
     package: str,
     latest_dir: Path,
     aur_package_checker: AurPackageChecker,
-) -> tuple[list[Finding], list[str]]:
+) -> tuple[list[Finding], list[str], str]:
     diff_text, errors = cache.diff_baseline_to_latest(package, latest_dir)
     scriptlet_files = install_script_references(latest_dir)
     findings: list[Finding] = []
@@ -328,7 +388,7 @@ def _review_metadata_changes(
             array_views=views,
         )
     findings.extend(analyze_metadata_tree_changes(cache.baseline_dir(package), latest_dir))
-    return dedupe_findings(findings), list(dict.fromkeys(errors))
+    return dedupe_findings(findings), list(dict.fromkeys(errors)), diff_text
 
 
 def _new_texts_from_latest_dir(diff_text: str, latest_dir: Path) -> dict[str, str]:
