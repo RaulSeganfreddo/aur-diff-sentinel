@@ -173,10 +173,12 @@ Conservative regexes and lightweight context checks cover:
   during builds.
 - **System changes:** privilege commands, setuid/setgid permissions, writes
   outside `$pkgdir`, and package-manager commands in live-system contexts.
-- **Package metadata:** install-script references, added install scripts, pacman
-  hooks, and ELF files added directly to AUR metadata.
+- **Package metadata:** install-script references, and install scripts, pacman
+  hooks, `sh` or `bash` scripts, and ELF files added directly to AUR metadata.
 - **Dependencies:** additions, removals, and group changes in `PKGBUILD` and
   `.SRCINFO`, including likely AUR dependencies when detectable.
+- **Combinations:** a new dependency next to other high-risk signals, and the
+  signals that together suggest a package install on the live system.
 
 ## What it is not
 
@@ -238,14 +240,15 @@ reviewed. During refresh, cached packages without readable versions are reported
 as incomplete and left unchanged, even with `--force`.
 
 `baseline status` reads the cache and queries installed versions; it does not
-discover new AUR updates. The usual states are:
+discover new AUR updates. The usual states, as the report names them, are:
 
 | State | Meaning |
 |---|---|
-| `pending` | Candidate metadata is cached; the baseline version is still installed. |
-| `ready` | The candidate version is installed; its baseline can be checked for refresh. |
-| `current` | Installed, baseline, and cached reviewed versions agree. |
-| `uninitialized` | Reviewed metadata is cached, but no baseline exists yet. |
+| `Current` | Installed, baseline, and cached reviewed versions agree. |
+| `Ready to refresh` | The candidate version is installed; its baseline can be checked for refresh. |
+| `Pending reviewed metadata` | Candidate metadata is cached; the baseline version is still installed. |
+| `Installed not reviewed` | The installed version is neither the baseline nor the cached candidate. |
+| `Cached without a baseline` | Reviewed metadata is cached, but no baseline exists yet. |
 
 `Current` does not mean AUR has no newer release. Run `updates` to discover it.
 If the candidate version cannot be determined, an installed package appears in

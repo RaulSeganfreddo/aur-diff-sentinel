@@ -26,8 +26,8 @@ analysis. Manual review is still required.
   `"$(case … esac)"` can be missed when strings inside it hold a quote, a `#` or a `;`; so can what follows
   such a string in a `-c` payload that is in double quotes or in pieces (`'… it'\''s …'`).
   An `&` inside `$[…]` or a `[…]` pattern is read as the end of the command, a ` #` in an unquoted `${…}`
-  (`${x# #}`) as a comment, and a `$(`, `${`, `'` or `"` left open between backquotes can hide the rest of
-  the line. Lines of a here-document or of a string that spans
+  (`${x# #}`) as a comment, and a `'` left open between backquotes, or a `"` when the backquotes are inside
+  `$(…)`, can hide the rest of the line. Lines of a here-document or of a string that spans
   several lines are read as commands, so prose with `;` or `&` before a command name can be reported.
   Where Bash needs no `;` (`if (a) then b; fi`) the line is also read with one written there, wherever it
   stands, so quoted prose such as `"(optional) then sudo …"` can be reported too. So can text
@@ -79,24 +79,22 @@ analysis. Manual review is still required.
   dependencies removed from it; a quoted value the hunk cuts is read only when
   it starts with a URL whose host is complete.
 - `array-syntax-unsupported` looks for the names of the watched arrays in the text, with quotes and
-  backslashes removed, wherever they stand, and reads the words of each array it finds opened with
-  `name=(`. It reads only plain words, quotes, comments and `${name...}` with nothing nested in it;
-  any other construct (a command or process substitution, `$((...))`, a parenthesis in a word, a
-  `[` that starts a word and is no plain `[...]`, a
-  `${...}` that holds a quote, brace or `$` or starts with a blank or `|` (Bash 5.3 `${ cmd; }`), `$[...]`, a `$` or
-  `..` cut by a line continuation, text right after the
-  closing `)`) is reported and the
-  array is not read any further, as is a `name=(` found inside a quote or a word of another array. It
-  reports more than Bash would assign: text such as `echo "source=x"` or a trailing comment that
-  names an array is reported, and so is an array at the start of a line that follows a trailing
-  backslash, since after a comment or a here-document delimiter (`E\`) Bash does not join the two.
-  Names that brace expansion produces in `declare` arguments are left to
-  `array-assigned-indirectly`, and `[i]=` words inside `name=(...)` to `array-subscript-unresolved`.
-  In `--diff` mode a word added after the point where reading stopped is not reported by this rule
-  (`updates` reports the line where it stopped).
-  In `--diff` mode the words of an array that opens before the hunk are not read, so a brace
-  expansion added deep inside a long array is reported only by `updates`; a diff without `+++`
-  file headers is not read by this rule.
+  backslashes removed, wherever a word can start (so not in `x='source=(…)'`), and reads the words of
+  each array it finds opened with `name=(`. It reads only plain words, quotes, comments and `${name...}`
+  with nothing nested in it; any other construct (a command or process substitution, `$((...))`, a
+  parenthesis in a word, a `[` that starts a word and is no plain `[...]`, a `${...}` that holds a
+  quote, brace or `$` or starts with a blank or `|` (Bash 5.3 `${ cmd; }`), `$[...]`, a `$` or `..` cut
+  by a line continuation, text right after the closing `)`) is reported and the array is not read any
+  further, as is a `name=(` found inside a quote or a word of another array. It reports more than Bash
+  would assign: text such as `echo "source=x"` or a trailing comment that names an array is reported,
+  and so is an array at the start of a line that follows a trailing backslash, since after a comment or
+  a here-document delimiter (`E\`) Bash does not join the two. Names that brace expansion produces in
+  `declare` arguments are left to the array readings below, or to `array-assigned-indirectly` for a name
+  reference (`declare -n`), and `[i]=` words inside `name=(...)` to `array-subscript-unresolved`. In
+  `--diff` mode a word added after the point where reading stopped is not reported by this rule
+  (`updates` reports the line where it stopped). In `--diff` mode the words of an array that opens
+  before the hunk are not read, so a brace expansion added deep inside a long array is reported only by
+  `updates`; a diff without `+++` file headers is not read by this rule.
 - Arrays are read twice, line by line with simple quoting and as a whole with
   Bash quoting, comments, line continuations and `[index]=` elements, and the
   findings of both readings are reported. When a `PKGBUILD` assigns an array
@@ -106,8 +104,8 @@ analysis. Manual review is still required.
   those assignments, one line at a time, and its findings are added. No reading
   sees an assignment inside `$(…)` or `${ …; }`, through `eval`, `alias`, `trap`
   or `bash -c`, or in text that spans several lines; `printf -v`, `read -a`,
-  `mapfile`, `unset`, a `for` loop, `${name:=…}` (also inside a comment or
-  quotes) and name references are reported as `array-assigned-indirectly` for
+  `mapfile`, `unset`, a `for` loop, `${name:=…}` (also inside quotes
+  or a comment at the end of a line) and name references are reported as `array-assigned-indirectly` for
   manual review, also when the name is only known at runtime (but `unset`
   only for a name written out), but not when the command or its option is
   spelled at runtime (`$cmd -a "$name"`, `printf $opt …`). A
@@ -141,12 +139,12 @@ analysis. Manual review is still required.
   existing `SKIP` reports that `SKIP` as added. Each `SKIP` is also matched to
   the source it now covers, so the same change can be reported on two lines,
   and an unchanged `SKIP` is reported when its source is new or changed.
-- Every source URL of a changed array is compared, so inserting one entry also
-  reports the unchanged URLs of that array (in `--diff` mode, those in the hunk).
+- When a change only adds lines to a source array, the URLs on its unchanged
+  lines are reported as added too (in `--diff` mode, those in the hunk).
   An override elsewhere could have left them ineffective in the baseline, which
   the text alone cannot rule out. Changed URLs are paired by position, so
-  removing one entry can report a domain change between unrelated entries, even
-  to a host the array already used.
+  removing one entry while another changes can report a domain change between
+  unrelated entries, even to a host the array already used.
 - makepkg cuts the `name::` alias of a source in its expanded value, so a `::`
   inside `${…}`, `$(…)` or backquotes (`${_n::1}`) is no separator. A source that
   may hold such a `::` is compared in several readings (cut at the first `::`, at
