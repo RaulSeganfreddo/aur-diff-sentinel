@@ -180,12 +180,33 @@ CATALOG: dict[str, RuleInfo] = {
     ),
     "network-in-build": RuleInfo(
         severity=Severity.HIGH,
-        message="Network activity inside build function",
+        message="Network activity in the PKGBUILD",
         hint="PKGBUILDs should normally declare downloaded inputs in source=().",
-        what="Network activity was detected inside a build function.",
+        what=(
+            "A command that uses the network was detected in the PKGBUILD. Outside functions it runs as soon as "
+            "the PKGBUILD is read."
+        ),
         why="PKGBUILDs should normally declare downloaded inputs in source=() so makepkg can verify them.",
         inspect="Check whether the network access can be replaced with a source=() entry and checksum verification.",
-        summary="network activity during build",
+        summary="network activity in PKGBUILD",
+    ),
+    "network-in-scriptlet": RuleInfo(
+        severity=Severity.HIGH,
+        message="Network activity in install script or hook",
+        hint="Install scripts and pacman hooks run as root, and no checksum covers what they download.",
+        what="A command that uses the network was detected in an install script or pacman hook.",
+        why="Install scripts and hooks run as root on the live system, and makepkg does not verify what they download.",
+        inspect="Check what is downloaded, where it is written, and whether a later line runs it.",
+        summary="network activity in live script",
+    ),
+    "remote-shell": RuleInfo(
+        severity=Severity.HIGH,
+        message="Raw network connection that can carry a shell",
+        hint="/dev/tcp, nc -e and socat EXEC: can give a remote host control of this system.",
+        what="A Bash network path (/dev/tcp, /dev/udp), nc -e or socat EXEC: was detected.",
+        why="These can connect a shell to a remote host, and package metadata rarely needs them.",
+        inspect="Check which host is contacted and what is sent or run. Some scripts only test whether a port is open.",
+        summary="possible remote shell",
     ),
     "writes-outside-pkgdir": RuleInfo(
         severity=Severity.HIGH,

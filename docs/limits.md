@@ -12,7 +12,8 @@ analysis. Manual review is still required.
 - Source, checksum, and dependency comparisons support limited metadata syntax.
 - Some shell constructs can be missed: a diff that changes only one line of a
   multi-line (`\`) command and here-documents.
-- Commands are looked for line by line. One is missed after a redirection or `coproc` that comes first,
+- Commands are looked for line by line. One is missed after a redirection or `coproc` that comes first, with
+  a redirection right against its name or subcommand (`curl>file URL`, `git clone>file URL`),
   after `time --`, in a function body without braces (`f() (curl …)`), right against a reserved word
   (`do(curl …)`), and on the line that closes a string opened on an earlier one. On the line of its
   `case` label (`x) curl …`) one is found if the label has at most 1,000 characters, no quotes or
@@ -42,6 +43,26 @@ analysis. Manual review is still required.
   follow quotes, so `echo "x; eval y"` is reported.
 - A command name held in a variable (`c=curl; $c …`) is not resolved, and some rules miss one that is
   quoted or escaped (`"sudo" …`, `s\udo …`).
+- Network use is looked for in the `PKGBUILD` (`network-in-build`), in install scripts and in hooks
+  (`network-in-scriptlet`, and `scriptlet-package-manager` for `npm` and the like). In the other files of a
+  package, such as a start script, it is looked for only in functions named as those of a `PKGBUILD` or of an
+  install script. In `--diff` mode an install script whose name does not end in `.install` is recognised only
+  where the hunk shows the start of a function such as `post_install`. The commands are `curl`, `wget`,
+  `git clone`, `pip install`, `go get`, `cargo install` and the JavaScript package managers. Missed are other
+  tools (`aria2c`, `scp`, `rsync`), other forms of the same ones (`python -m pip install`, `pip -q install`,
+  `git -C … clone`, `busybox wget`), commands run by another command (`xargs curl`, `find -exec curl`,
+  `su -c 'curl …'`, `trap 'curl …' EXIT`) and code given to `node -e` or `ruby -e`.
+- At the top level of a `PKGBUILD` and in its helper functions a line can also be a part of an array, so `curl`
+  and `wget` count only with an option, a path, a URL, an IPv4 address or a word that starts with a variable
+  and holds no `=`: one with only the name of a host (`wget example.org`, `wget "www.$_domain"`) or an IPv6
+  address is missed, and so is `yarn` alone. A line that is a whole array, or the start of one, needs more than
+  a variable (`depends=(gtk3 curl "$_electron")` is not reported), but `curl "$_electron"` on a further line of
+  an array is reported. So are instructions for the user in a here-document or a string of several lines, where
+  a line reads as one of these commands; in an install script, also prose such as `curl is required`.
+- `remote-shell` looks for `/dev/tcp/` and `/dev/udp/` written out, `nc`, `ncat` and `netcat` with `-e`, `-c` or
+  `--exec`, and `socat` with `EXEC:`, `SYSTEM:` or `SHELL:`, in every file. A test of a local port is reported
+  too. A shell connected in another way is missed (`nc … | sh`, a named pipe, `telnet`, `busybox nc -e`, a
+  script in Python).
 - Pipes are followed through `|`, `|&`, one-line `{ …; }` and `( … )` groups, a one-line `if … fi` or
   `for`/`while`/`until`/`select` loop piped into a shell (`for …; do curl …; done | sh`),
   `$(…)` and `bash -c` payloads, and a `<<<` here-string given to a shell (missed after a

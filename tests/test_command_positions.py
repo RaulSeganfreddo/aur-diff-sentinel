@@ -469,14 +469,14 @@ FALSE_POSITIVE_ROWS: list[tuple[str, str | None, set[str]]] = [
     ("echo exec curl | bash", "build", {"network-in-build"}),
     ("nohup=1", "build", {"network-in-build", "curl-pipe-shell"}),
     # Helper functions and look-alike names keep no build context.
-    (f"curl -s {URL}", "_build_foo", {"network-in-build"}),
+    ("cp x /usr/bin/x", "_build_foo", {"writes-outside-pkgdir"}),
     ("cp x /usr/bin/x", "_package_foo", {"writes-outside-pkgdir"}),
     ("cp x /usr/bin/x", "packages_foo", {"writes-outside-pkgdir"}),
     ("cp x /usr/bin/x", "packagefoo", {"writes-outside-pkgdir"}),
     ("cp x /usr/bin/x", "package_", {"writes-outside-pkgdir"}),
-    (f"curl -s {URL}", "verify_signature", {"network-in-build"}),
-    (f"curl -s {URL}", "pkgver_helper", {"network-in-build"}),
-    (f"curl -s {URL}", "get_pkgver", {"network-in-build"}),
+    ("cp x /usr/bin/x", "verify_signature", {"writes-outside-pkgdir"}),
+    ("cp x /usr/bin/x", "pkgver_helper", {"writes-outside-pkgdir"}),
+    ("cp x /usr/bin/x", "get_pkgver", {"writes-outside-pkgdir"}),
     # Ordinary split-package, pkgver() and verify() bodies stay silent.
     ('install -Dm755 x "$pkgdir/usr/bin/x"', "package_foo", {"writes-outside-pkgdir", "network-in-build"}),
     ("git describe --long --tags | sed 's/-/./g'", "pkgver", {"network-in-build", "curl-pipe-shell"}),
@@ -564,13 +564,12 @@ class BuildContextTests(unittest.TestCase):
             "pkgname=(a b)\n"
             "package_a() {\n  cp x /usr/bin/x\n}\n"
             "package_b() {\n  make\n}\n"
-            f"curl -s {URL}\n"
+            "cp x /usr/bin/y\n"
         )
         findings = [f for f in scan_text(text) if f.rule_id == "writes-outside-pkgdir"]
         self.assertEqual(1, len(findings))
         self.assertEqual("package_a", findings[0].function_name)
         self.assertEqual("build", findings[0].execution_context)
-        self.assertNotIn("network-in-build", rule_ids(text))
 
     def test_each_function_in_a_file_gets_its_own_context(self) -> None:
         text = (
@@ -619,10 +618,10 @@ class BuildContextTests(unittest.TestCase):
     def test_diff_in_a_helper_function_stays_silent(self) -> None:
         diff = (
             "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1,3 +1,4 @@\n"
-            f" _build_foo() {{\n+  curl -s {URL}\n   make\n }}\n"
+            " _build_foo() {\n+  cp x /usr/bin/x\n   make\n }\n"
         )
         found = {f.rule_id for f in scan_diff_text(diff, filename="PKGBUILD")}
-        self.assertNotIn("network-in-build", found)
+        self.assertNotIn("writes-outside-pkgdir", found)
 
 
 class CommandPositionUpdateTests(TempRootTestCase):

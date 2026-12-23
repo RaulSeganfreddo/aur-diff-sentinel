@@ -154,6 +154,8 @@ DEPENDENCY_RISK_SIGNALS = frozenset({
     "checksum-array-removed",
     "checksum-algorithm-weakened",
     "network-in-build",
+    "network-in-scriptlet",
+    "remote-shell",
     "direct-exec-package-manager",
     "decoded-pipe-shell",
     "curl-pipe-shell",

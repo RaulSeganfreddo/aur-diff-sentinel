@@ -92,9 +92,37 @@ def _runs_eval(content: str, depth: int = 0) -> bool:
 
 
 def _network_in_build(line: SourceLine) -> bool:
-    return line.execution_context == "build" and any(
-        _is_network_command(tokens) for tokens in shell_commands(line.content)
+    if line.execution_context == "build":
+        return any(_is_network_command(tokens) for tokens in shell_commands(line.content))
+    # The rest of a PKGBUILD: its top level, and the functions that the build can call.
+    if line.execution_context is not None or not (line.filename or "PKGBUILD").endswith("PKGBUILD"):
+        return False
+    is_array = _ONLY_AN_ARRAY_RE.match(strip_unquoted_comment(line.content)) is not None
+    evidence = _ARGUMENT_RE if is_array else _ARGUMENT_OR_VARIABLE_RE
+    return any(
+        _is_network_call(tokens) and (not _is_download_command(tokens) or any(map(evidence.search, tokens[1:])))
+        for tokens in shell_commands(line.content)
     )
+
+
+# Outside the functions of makepkg a line can also be a part of an array: ``curl git "$_electron"``.
+# An option, a path, a URL or an IP address tells a command from that, and so does a variable without
+# a version (``$_url``, not ``$_name=$pkgver``) where the line is not an array from its start.
+_ARGUMENT_RE = re.compile(r"^-|[/?&]|^\d+(?:\.\d+){3}")
+_ARGUMENT_OR_VARIABLE_RE = re.compile(_ARGUMENT_RE.pattern + r"|^\$[^=]*$")
+_ONLY_AN_ARRAY_RE = re.compile(r"\s*+\w++\+?=\([^()`]*+\)?+\s*+$")
+
+
+def _network_in_scriptlet(line: SourceLine) -> bool:
+    return line.execution_context in SCRIPTLET_CONTEXTS and any(
+        _is_network_call(tokens) and not is_js_package_manager_command(tokens)
+        for tokens in shell_commands(line.content)
+    )
+
+
+def _is_network_call(tokens: list[str]) -> bool:
+    """A network command with arguments, not a word that names the tool or an address that ends with it."""
+    return len(tokens) > 1 and "://" not in tokens[0] and _is_network_command(tokens)
 
 
 def _is_network_command(tokens: list[str]) -> bool:
@@ -126,6 +154,25 @@ def _decoded_pipe_shell(line: SourceLine) -> bool:
 
 def _pipeline_match(line: SourceLine, producer) -> bool:
     return pipeline_feeds(line.content, producer, _is_shell_command)
+
+
+# Bash opens a connection for these names. ``nc -e`` and socat's ``EXEC:`` join a program to one.
+_BASH_SOCKET_RE = re.compile(r"/dev/(?:tcp|udp)/\S")
+_NETCAT_EXEC_RE = re.compile(r"-[A-Za-z0-9]*[ec]|--(?:sh-|lua-)?exec")
+_SOCAT_EXEC_RE = re.compile(r"(?:exec|system|shell):", re.IGNORECASE)
+
+
+def _remote_shell(line: SourceLine) -> bool:
+    return _BASH_SOCKET_RE.search(strip_unquoted_comment(line.content)) is not None or any(
+        _connects_a_program(tokens) for tokens in shell_commands(line.content)
+    )
+
+
+def _connects_a_program(tokens: list[str]) -> bool:
+    command = command_name(tokens[0])
+    if command in {"nc", "ncat", "netcat"}:
+        return any(map(_NETCAT_EXEC_RE.match, tokens[1:]))
+    return command == "socat" and any(map(_SOCAT_EXEC_RE.match, tokens[1:]))
 
 
 def _is_shell_command(tokens: list[str]) -> bool:
@@ -382,6 +429,8 @@ RULES: list[Rule] = [
     _rule("scriptlet-package-manager", _scriptlet_package_manager),
     _rule("direct-exec-package-manager", _direct_exec_package_manager),
     _rule("network-in-build", _network_in_build),
+    _rule("network-in-scriptlet", _network_in_scriptlet),
+    _rule("remote-shell", _remote_shell),
     _rule("writes-outside-pkgdir", _writes_outside_pkgdir),
     _rule("array-assigned-indirectly", _array_assigned_indirectly),
 ]

