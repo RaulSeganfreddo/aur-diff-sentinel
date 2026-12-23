@@ -135,3 +135,32 @@ def run_git(repo: Path, *args: str) -> None:
     )
     if result.returncode != 0:
         raise AssertionError(result.stderr or result.stdout)
+
+
+def replacement_diff(old: str, new: str, *, filename: str = "PKGBUILD") -> str:
+    return "\n".join(
+        [
+            f"--- a/{filename}",
+            f"+++ b/{filename}",
+            "@@ -1 +1 @@",
+            f"-{old}",
+            f"+{new}",
+        ]
+    )
+
+
+def diff_section(
+    *body: str,
+    filename: str = "PKGBUILD",
+    hunk: str = "@@ -1 +1 @@",
+    new_file: bool = False,
+) -> str:
+    return "\n".join(
+        [
+            f"diff --git a/{filename} b/{filename}",
+            "--- /dev/null" if new_file else f"--- a/{filename}",
+            f"+++ b/{filename}",
+            hunk,
+            *body,
+        ]
+    )

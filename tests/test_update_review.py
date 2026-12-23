@@ -1202,6 +1202,14 @@ class UpdateWorkflowTests(TempRootTestCase):
         self.assertIn("unsafe for reporting", errors[0])
         self.assertNotIn("\n", errors[0])
 
+    def test_reconstruction_mutation_error_remains_global(self):
+        cache = AurCache(self.root)
+        cache.fetcher = lambda update, target: write_metadata(target, update.package, "1.1", "1")
+        with patch.object(cache, "initialize_baseline_from_installed_version", side_effect=CacheMutationError("write failed")):
+            from aur_diff_sentinel.update_review import review_updates
+            with self.assertRaises(CacheMutationError):
+                review_updates([AurUpdate("example-bin", "1.0-1", "1.1-1")], cache)
+
 
 class LongArrayUpdateReviewTests(TempRootTestCase):
     """Arrays whose opener lies outside the 3-line hunk context in ``updates``."""

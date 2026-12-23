@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
@@ -8,7 +9,7 @@ from aur_diff_sentinel.baseline_status import BaselineState, scan_baseline_statu
 from aur_diff_sentinel.cache import AurCache
 from aur_diff_sentinel.cli import run
 from aur_diff_sentinel.models import Severity
-from aur_diff_sentinel.provider import AurUpdate, InstalledPackageStatus
+from aur_diff_sentinel.provider import AurUpdate, InstalledPackageStatus, default_runner
 from aur_diff_sentinel.report import format_update_review
 from aur_diff_sentinel.update_review import PackageReview, UpdateReviewResult
 from tests.helpers import TempRootTestCase, finding, reviewed_cache, write_cached_pair, write_metadata
@@ -643,3 +644,98 @@ class UpdatesCliTests(TempRootTestCase):
         self.assertIn("unknown-status-pkg: pacman database error", stdout)
         self.assertFalse(cache.latest_dir("orphan-pkg").exists())
         self.assertTrue(cache.latest_dir("unknown-status-pkg").exists())
+
+
+class IncompleteAnalysisCliTests(TempRootTestCase):
+    def invoke(self, args, cache, updates):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("aur_diff_sentinel.cli.AurCache", return_value=cache), patch(
+            "aur_diff_sentinel.cli.discover_updates", return_value=updates
+        ), patch("aur_diff_sentinel.update_review.installed_version", return_value="1.1-1"):
+            code = run(args, stdout=stdout, stderr=stderr)
+        self.assertEqual(stderr.getvalue(), "")
+        return code, stdout.getvalue()
+
+    def test_partial_snapshot_is_not_published_and_batch_continues(self):
+        for packet in (False, True):
+            with self.subTest(packet=packet):
+                cache = AurCache(self.root / str(packet))
+                write_cached_pair(cache, "valid-pkg", ("1.0", "1"), ("1.1", "1"))
+                def fetch(update, target):
+                    write_metadata(target, update.package, "1.1", "1")
+                cache.fetcher = fetch
+                def runner(command):
+                    return subprocess.CompletedProcess(command, 0, "PKGBUILD\nbad.install\n", "")
+                def bytes_runner(command):
+                    failed = command[-1].endswith(":bad.install")
+                    return subprocess.CompletedProcess(command, int(failed), b"pkgver=1.0\npkgrel=1\n", b"error")
+                cache.runner = runner
+                cache.bytes_runner = bytes_runner
+                with patch("aur_diff_sentinel.cache.find_commit_for_version", return_value="abc"):
+                    code, output = self.invoke(
+                        ["updates"] + (["--review-packet"] if packet else []), cache,
+                        [AurUpdate(p, "1.0-1", "1.1-1") for p in ("broken-pkg", "valid-pkg")],
+                    )
+                self.assertEqual(code, 2)
+                self.assertIn("baseline reconstruction failed", output)
+                self.assertIn("bad.install", output)
+                self.assertIn("valid-pkg", output)
+                self.assertFalse(cache.has_baseline("broken-pkg"))
+                self.assertEqual(list((cache.root / "baselines").glob(".broken-pkg-*")), [])
+
+    def test_decode_error_routes_through_discovery_fetch_and_history(self):
+        for stage in ("discovery", "fetch", "history"):
+            with self.subTest(stage=stage):
+                def fail(*args):
+                    with patch("aur_diff_sentinel.provider.subprocess.run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")):
+                        default_runner(["git", "show"])
+                cache = AurCache(self.root / stage)
+                cache.fetcher = lambda update, target: write_metadata(target, update.package, "1.1", "1")
+                write_cached_pair(cache, "valid-pkg", ("1.0", "1"), ("1.1", "1"))
+                if stage == "fetch":
+                    def fetch(update, target):
+                        if update.package == "broken-pkg":
+                            fail()
+                        write_metadata(target, update.package, "1.1", "1")
+                    cache.fetcher = fetch
+                if stage == "history":
+                    cache.runner = fail
+                if stage == "discovery":
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with patch("aur_diff_sentinel.cli.discover_updates", side_effect=fail):
+                        code = run(["updates"], stdout=stdout, stderr=stderr)
+                    self.assertEqual(code, 2)
+                    self.assertIn("cannot decode", stderr.getvalue())
+                else:
+                    code, output = self.invoke(["updates"], cache, [
+                        AurUpdate(p, "1.0-1", "1.1-1") for p in ("broken-pkg", "valid-pkg")])
+                    self.assertEqual(code, 2)
+                    self.assertIn("cannot decode", output)
+                    self.assertIn("valid-pkg", output)
+
+    def test_cached_invalid_versions_are_visible_and_valid_refresh_continues(self):
+        for force in (False, True):
+            for kind in ("baseline-missing", "baseline-invalid", "candidate-missing", "candidate-invalid", "both"):
+                with self.subTest(force=force, kind=kind):
+                    cache = AurCache(self.root / f"{kind}-{force}")
+                    for package in ("broken-pkg", "valid-pkg"):
+                        write_cached_pair(cache, package, ("1.0", "1"), ("1.1", "1"))
+                    marker = cache.baseline_dir("broken-pkg") / ".aur-sentinel-baseline-version"
+                    if kind in ("baseline-missing", "both"):
+                        marker.unlink()
+                    elif kind == "baseline-invalid":
+                        marker.write_bytes(b"\xff")
+                    if kind.startswith("candidate") or kind == "both":
+                        for filename in ("PKGBUILD", ".SRCINFO"):
+                            path = cache.latest_dir("broken-pkg") / filename
+                            if kind == "candidate-invalid":
+                                path.write_bytes(b"\xff")
+                            elif path.exists():
+                                path.unlink()
+                    before = (cache.baseline_dir("broken-pkg") / "PKGBUILD").read_bytes()
+                    code, output = self.invoke(["baseline", "refresh"] + (["--force"] if force else []), cache, [])
+                    self.assertEqual(code, 2)
+                    self.assertIn("broken-pkg", output)
+                    self.assertIn("version could not be determined", output)
+                    self.assertEqual((cache.baseline_dir("broken-pkg") / "PKGBUILD").read_bytes(), before)
+                    self.assertEqual(cache.baseline_version("valid-pkg"), "1.1-1")

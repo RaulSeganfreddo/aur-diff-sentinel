@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -147,3 +148,8 @@ class ProviderTests(unittest.TestCase):
             return completed([], stdout="Repository : extra\nName : foo-git\n")
 
         self.assertTrue(is_aur_package("foo-git", runner=runner))
+
+    def test_runner_decode_failure_is_an_operational_error(self):
+        with self.assertRaisesRegex(RuntimeError, "cannot decode output") as raised:
+            default_runner([sys.executable, "-c", "import sys; sys.stdout.buffer.write(bytes([255]))"])
+        self.assertIsInstance(raised.exception.__cause__, UnicodeDecodeError)

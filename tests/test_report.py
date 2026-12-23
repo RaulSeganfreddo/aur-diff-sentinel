@@ -277,6 +277,26 @@ class ReportTests(unittest.TestCase):
                     self.assertIn("Why:", report)
                     self.assertIn("Inspect:", report)
 
+    def test_diff_report_orders_findings_by_location_within_severity(self) -> None:
+        diff = "\n".join(
+            [
+                "--- a/PKGBUILD",
+                "+++ b/PKGBUILD",
+                "@@ -1,2 +1,2 @@",
+                "-sha256sums=('abc')",
+                "+sha256sums=('SKIP')",
+                "-pkgver=1",
+                "+eval flags",
+            ]
+        )
+
+        high_lines = [
+            line for line in format_findings(scan_diff_text(diff)).splitlines() if line.startswith("-")
+        ]
+
+        self.assertIn("PKGBUILD:1", high_lines[0])
+        self.assertIn("PKGBUILD:2", high_lines[1])
+
 
 class TerminalSafeTests(unittest.TestCase):
     def test_neutralizes_ansi_escape_sequence(self) -> None:
