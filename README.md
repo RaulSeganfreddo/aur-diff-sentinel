@@ -378,3 +378,11 @@ Standard installation uses build isolation to provision build tools. If you choo
 `--no-build-isolation`, you must supply those tools yourself, including setuptools.
 `--version` reads installed distribution metadata: reinstall after a release-version
 change. If the distribution is not installed, the source CLI reports `unknown`.
+
+## License
+
+Copyright (C) 2026 Raul Seganfreddo
+
+aur-diff-sentinel is free software, released under the GNU General Public License,
+version 3 or (at your option) any later version. It comes with no warranty.
+See [LICENSE](LICENSE) for the full text.
